@@ -169,18 +169,15 @@ extern "C" {
   fn pthread_getspecific(key: U64) -> Option[Ptr[mut CVoid]]
   fn pthread_setspecific(key: U64, val: Option[Ptr[mut CVoid]]) -> CInt
 
-  fn tesser_uv_default_loop_slot() -> Ptr[mut CVoid]
-  fn tesser_uv_default_loop_state() -> Ptr[mut CInt]
-
   fn task_self_trap() -> U32
   fn semaphore_create(task: U32, sem: Ptr[mut U32], policy: CInt, value: CInt) -> CInt
   fn semaphore_destroy(task: U32, sem: U32) -> CInt
   fn semaphore_signal(sem: U32) -> CInt
   fn semaphore_wait(sem: U32) -> CInt
-  fn semaphore_timedwait(sem: U32, wait_time: MachTimespec) -> CInt
+  fn semaphore_timedwait(sem: U32, wait_time: U64) -> CInt
 
-  // Darwin errno + BSD sockets + IP address formatting
-  fn tesser_uv_errno() -> CInt
+  // Darwin errno + BSD sockets + IP address formatting (direct libc decls, deduplicated by v0.9.1)
+  fn __error() -> Ptr[mut CInt]
   fn socket(domain: CInt, socktype: CInt, proto: CInt) -> CInt
   fn socketpair(domain: CInt, socktype: CInt, proto: CInt, sv: Ptr[mut CInt]) -> CInt
   fn bind(fd: CInt, addr: Ptr[CVoid], addrlen: U32) -> CInt
@@ -218,7 +215,7 @@ extern "C" {
   fn pwrite(fd: CInt, buf: Ptr[U8], n: CSize, offset: I64) -> CSSize
   fn stat(path: Ptr[CChar], st: Ptr[mut DarwinStat]) -> CInt
   fn lstat(path: Ptr[CChar], st: Ptr[mut DarwinStat]) -> CInt
-  fn tesser_uv_fstat(fd: CInt, st: Ptr[mut DarwinStat]) -> CInt
+  fn fstat(fd: CInt, st: Ptr[mut DarwinStat]) -> CInt
   fn mkdir(path: Ptr[CChar], mode: U16) -> CInt
   fn rmdir(path: Ptr[CChar]) -> CInt
   fn rename(old_path: Ptr[CChar], new_path: Ptr[CChar]) -> CInt
@@ -230,7 +227,7 @@ extern "C" {
   fn link(path1: Ptr[CChar], path2: Ptr[CChar]) -> CInt
   fn symlink(path1: Ptr[CChar], path2: Ptr[CChar]) -> CInt
   fn readlink(path: Ptr[CChar], buf: Ptr[mut CChar], bufsiz: CSize) -> CSSize
-  fn tesser_uv_realpath(path: Ptr[CChar], resolved: Ptr[mut CChar]) -> Option[Ptr[mut CChar]]
+  fn realpath(path: Ptr[CChar], resolved: Ptr[mut CChar]) -> Option[Ptr[mut CChar]]
   fn getcwd(buf: Ptr[mut CChar], size: CSize) -> Option[Ptr[mut CChar]]
   fn chdir(path: Ptr[CChar]) -> CInt
   fn getenv(name: Ptr[CChar]) -> Option[Ptr[CChar]]
@@ -283,8 +280,15 @@ extern "C" {
   ) -> CInt
 }
 
-pub fn sys_default_loop_slot() -> Ptr[mut CVoid] = unsafe { tesser_uv_default_loop_slot() }
-pub fn sys_default_loop_state() -> Ptr[mut CInt] = unsafe { tesser_uv_default_loop_state() }
+// Native v0.9.1 `.bss` static storage for process-wide `uv_default_loop()` singleton
+// (1072 bytes, 8-byte aligned; zero C shims, zero startup initialization cost).
+static mut DEFAULT_LOOP_BUF: [U64; 134] = [0u64; 134]
+static mut DEFAULT_LOOP_STATE: [CInt; 1] = [0i32]
+
+pub fn sys_default_loop_slot() -> Ptr[mut CVoid] =
+  unsafe { DEFAULT_LOOP_BUF.as_mut_ptr().cast@[CVoid]() }
+pub fn sys_default_loop_state() -> Ptr[mut CInt] =
+  unsafe { DEFAULT_LOOP_STATE.as_mut_ptr() }
 
 /// Returns monotonic high-resolution timestamp in nanoseconds (`uv_hrtime`).
 pub fn sys_hrtime_ns() -> U64 = unsafe { clock_gettime_nsec_np(CLOCK_MONOTONIC) }
@@ -371,24 +375,17 @@ pub fn sys_poller_wake(kq: CInt) {
 }
 
 /// Blocks in `kevent` for up to `timeout_ms` ms (`-1` = infinite, `0` = immediate poll).
-/// Uses a 1-event stack buffer (32 bytes) when only waiting on `EVFILT_USER` / timeout.
+/// Uses an uninitialized 1-event stack buffer (32 bytes, zero memset) when only waiting on `EVFILT_USER` / timeout.
 pub fn sys_poller_wait(kq: CInt, timeout_ms: Int) -> CInt {
   if kq < 0i32 { return 0i32 }
-  let events: mut [Kevent; 1] = [Kevent {
-    ident: 0u64,
-    filter: 0i16,
-    flags: 0u16,
-    fflags: 0u32,
-    data: 0i64,
-    udata: 0u64,
-  }]
+  let events: mut [Kevent; 1] = unsafe { uninit_array@[Kevent, 1]() }
   if timeout_ms < 0 {
     unsafe { kevent(kq, None, 0i32, Some(events.as_mut_ptr()), 1i32, None) }
   } else {
     let ms = timeout_ms.to_u64()
     let ts: [Timespec; 1] = [Timespec {
       tv_sec: (ms / 1000u64).to_i64(),
-      tv_nsec: ((ms % 1000u64) * 1_000_000u64).to_i64(),
+      tv_nsec: (ms % 1000u64).wrapping_mul(1_000_000u64).to_i64(),
     }]
     unsafe { kevent(kq, None, 0i32, Some(events.as_mut_ptr()), 1i32, Some(ts.as_ptr())) }
   }
@@ -400,7 +397,7 @@ pub fn sys_mutex_init(m: Ptr[mut CVoid]) -> CInt =
   0i32 - unsafe { pthread_mutex_init(m, None) }
 
 pub fn sys_mutex_init_recursive(m: Ptr[mut CVoid]) -> CInt {
-  let attr: mut [U64; 4] = [0u64; 4]
+  let attr: mut [U64; 4] = unsafe { uninit_array@[U64, 4]() }
   let ap = unsafe { attr.as_mut_ptr().cast@[CVoid]() }
   let r1 = unsafe { pthread_mutexattr_init(ap) }
   if r1 != 0i32 { return 0i32 - r1 }
@@ -500,7 +497,7 @@ pub fn sys_sem_wait(sem: U32) {
 }
 
 pub fn sys_sem_trywait(sem: U32) -> CInt {
-  let err = unsafe { semaphore_timedwait(sem, MachTimespec { tv_sec: 0u32, tv_nsec: 0i32 }) }
+  let err = unsafe { semaphore_timedwait(sem, 0u64) }
   if err == 0i32 { return 0i32 }
   if err == 49i32 { return -35i32 }
   -22i32
@@ -510,7 +507,7 @@ pub fn sys_sem_trywait(sem: U32) -> CInt {
 
 /// Returns the negative libuv error code corresponding to the current thread's `errno`.
 pub fn sys_neg_errno() -> CInt {
-  let e = unsafe { tesser_uv_errno() }
+  let e = unsafe { __error().read() }
   if e <= 0i32 { -22i32 } else { 0i32 - e }
 }
 
@@ -713,21 +710,14 @@ pub fn sys_poller_poll_io_into(
   if kq < 0i32 { return }
 
   if changes.len == 0 and small_hint {
-    let events: mut [Kevent; 16] = [Kevent {
-      ident: 0u64,
-      filter: 0i16,
-      flags: 0u16,
-      fflags: 0u32,
-      data: 0i64,
-      udata: 0u64,
-    }; 16]
+    let events: mut [Kevent; 16] = unsafe { uninit_array@[Kevent, 16]() }
     let nev = if timeout_ms < 0 {
       unsafe { kevent(kq, None, 0i32, Some(events.as_mut_ptr()), 16i32, None) }
     } else {
       let ms = timeout_ms.to_u64()
       let ts: [Timespec; 1] = [Timespec {
         tv_sec: (ms / 1000u64).to_i64(),
-        tv_nsec: ((ms % 1000u64) * 1_000_000u64).to_i64(),
+        tv_nsec: (ms % 1000u64).wrapping_mul(1_000_000u64).to_i64(),
       }]
       unsafe { kevent(kq, None, 0i32, Some(events.as_mut_ptr()), 16i32, Some(ts.as_ptr())) }
     }
@@ -740,14 +730,7 @@ pub fn sys_poller_poll_io_into(
     return
   }
 
-  let chg_buf: mut [Kevent; 64] = [Kevent {
-    ident: 0u64,
-    filter: 0i16,
-    flags: 0u16,
-    fflags: 0u32,
-    data: 0i64,
-    udata: 0u64,
-  }; 64]
+  let chg_buf: mut [Kevent; 64] = unsafe { uninit_array@[Kevent, 64]() }
   let mut nchg = 0
   let mut ci = 0
   while ci < changes.len {
@@ -779,14 +762,7 @@ pub fn sys_poller_poll_io_into(
     ci += 1
   }
 
-  let events: mut [Kevent; 64] = [Kevent {
-    ident: 0u64,
-    filter: 0i16,
-    flags: 0u16,
-    fflags: 0u32,
-    data: 0i64,
-    udata: 0u64,
-  }; 64]
+  let events: mut [Kevent; 64] = unsafe { uninit_array@[Kevent, 64]() }
   let chg_opt = if nchg > 0 { Some(chg_buf.as_ptr()) } else { None }
   let nev = if timeout_ms < 0 {
     unsafe { kevent(kq, chg_opt, nchg.to_i32(), Some(events.as_mut_ptr()), 64i32, None) }
@@ -794,7 +770,7 @@ pub fn sys_poller_poll_io_into(
     let ms = timeout_ms.to_u64()
     let ts: [Timespec; 1] = [Timespec {
       tv_sec: (ms / 1000u64).to_i64(),
-      tv_nsec: ((ms % 1000u64) * 1_000_000u64).to_i64(),
+      tv_nsec: (ms % 1000u64).wrapping_mul(1_000_000u64).to_i64(),
     }]
     unsafe {
       kevent(kq, chg_opt, nchg.to_i32(), Some(events.as_mut_ptr()), 64i32, Some(ts.as_ptr()))
@@ -892,7 +868,7 @@ pub fn sys_lstat(path: Ptr[CChar], st: Ptr[mut DarwinStat]) -> CInt {
 }
 
 pub fn sys_fstat(fd: CInt, st: Ptr[mut DarwinStat]) -> CInt {
-  if unsafe { tesser_uv_fstat(fd, st) } < 0i32 { return sys_neg_errno() }
+  if unsafe { fstat(fd, st) } < 0i32 { return sys_neg_errno() }
   0i32
 }
 
@@ -958,7 +934,7 @@ pub fn sys_readlink(path: Ptr[CChar], buf: Ptr[mut CChar], cap: CSize) -> CSSize
 }
 
 pub fn sys_realpath(path: Ptr[CChar], resolved: Ptr[mut CChar]) -> CInt {
-  match unsafe { tesser_uv_realpath(path, resolved) } {
+  match unsafe { realpath(path, resolved) } {
     Some(_) => 0i32,
     None => sys_neg_errno(),
   }

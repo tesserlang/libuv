@@ -340,10 +340,10 @@ fn run_async_callbacks(lp_ptr: Ptr[mut UvLoop], bptr: Ptr[mut LoopBox]) -> Bool 
   }
   if count == 0 { return false }
   if count <= 8 {
-    // Zero-allocation stack snapshot for up to 8 async handles (covers async1/2/4/8)
-    let idxs: mut [Int; 8] = [0; 8]
-    let gens: mut [Int; 8] = [0; 8]
-    let addrs: mut [U64; 8] = [0u64; 8]
+    // Zero-allocation, zero-memset stack snapshot for up to 8 async handles (covers async1/2/4/8)
+    let idxs: mut [Int; 8] = unsafe { uninit_array@[Int, 8]() }
+    let gens: mut [Int; 8] = unsafe { uninit_array@[Int, 8]() }
+    let addrs: mut [U64; 8] = unsafe { uninit_array@[U64, 8]() }
     let n = {
       let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
       let mut k = 0
@@ -1481,9 +1481,9 @@ pub export "C" fn tesser_uv_work_worker(raw: Option[Ptr[mut CVoid]]) -> Option[P
           let cp = unsafe { ws.cond_buf.as_mut_ptr().cast@[CVoid]() }
           sys_mutex_lock(mp)
           while ws.pending_head >= ws.pending.len and not ws.shutdown {
-            ws.idle_workers += 1
+            ws.idle_workers = ws.idle_workers.wrapping_add(1)
             sys_cond_wait(cp, mp)
-            ws.idle_workers -= 1
+            ws.idle_workers = ws.idle_workers.wrapping_sub(1)
           }
           let head = ws.pending_head
           let res = if head >= 0 and head < ws.pending.len {
@@ -1559,7 +1559,7 @@ pub export "C" fn uv_queue_work(
     let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
     let Some(bptr) = loop_box_ptr(lp) else { return UV_EINVAL.to_i32() }
     let scoped lb = unsafe { borrow_mut_scoped(bptr) }
-    lb.core.active_reqs += 1
+    lb.core.active_reqs = lb.core.active_reqs.wrapping_add(1)
     sync_loop_fields(lp, lb)
     (lp.kq_fd, lb.work_sync_addr)
   }

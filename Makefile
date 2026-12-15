@@ -10,9 +10,6 @@ all: check verify test lib test-c asan
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/default_loop_bss.o: src/sys_abi/default_loop_bss.c | $(BUILD_DIR)
-	$(CC) -O2 -fPIC -c $< -o $@
-
 check:
 	$(TESSER) check .
 
@@ -22,9 +19,9 @@ verify:
 test:
 	$(TESSER) test .
 
-lib: $(BUILD_DIR)/default_loop_bss.o
-	$(TESSER) build --lib=static --link-obj $(BUILD_DIR)/default_loop_bss.o -o $(BUILD_DIR)/libuv.a .
-	$(TESSER) build --lib=shared --link-obj $(BUILD_DIR)/default_loop_bss.o -o $(BUILD_DIR)/libuv.dylib .
+lib: | $(BUILD_DIR)
+	$(TESSER) build --lib=static -o $(BUILD_DIR)/libuv.a .
+	$(TESSER) build --lib=shared -o $(BUILD_DIR)/libuv.dylib .
 
 test-c: lib
 	$(CC) -O2 -Wall -Wextra -I$(UPSTREAM_UV_INC) tests/test_uv_phase1.c $(BUILD_DIR)/libuv.a -lpthread -o $(BUILD_DIR)/test_uv_phase1

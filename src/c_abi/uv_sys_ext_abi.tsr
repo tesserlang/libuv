@@ -1137,7 +1137,7 @@ pub export "C" fn uv_fs_readlink(
   let Some(rp) = req_opt else { return UV_EINVAL.to_i32() }
   let Some(path) = path_opt else { return UV_EINVAL.to_i32() }
   init_fs_req(lp_ptr, rp, UV_FS_READLINK, cb_opt, Some(path))
-  let tmp: mut [CChar; 1024] = [0i8; 1024]
+  let tmp: mut [CChar; 1024] = unsafe { uninit_array@[CChar, 1024]() }
   let n = sys_readlink(path, tmp.as_mut_ptr(), 1023u64)
   if n < 0i64 {
     return finish_fs_req(lp_ptr, rp, cb_opt.is_some(), n)
@@ -1173,7 +1173,7 @@ pub export "C" fn uv_fs_realpath(
   let Some(rp) = req_opt else { return UV_EINVAL.to_i32() }
   let Some(path) = path_opt else { return UV_EINVAL.to_i32() }
   init_fs_req(lp_ptr, rp, UV_FS_REALPATH, cb_opt, Some(path))
-  let tmp: mut [CChar; 1024] = [0i8; 1024]
+  let tmp: mut [CChar; 1024] = unsafe { uninit_array@[CChar, 1024]() }
   let rc = sys_realpath(path, tmp.as_mut_ptr())
   if rc != 0i32 {
     return finish_fs_req(lp_ptr, rp, cb_opt.is_some(), rc.to_i64())
@@ -1225,7 +1225,7 @@ pub export "C" fn uv_fs_copyfile(
     sys_close_fd(sfd)
     return finish_fs_req(lp_ptr, rp, cb_opt.is_some(), dfd.to_i64())
   }
-  let buf: mut [U8; 16384] = [0u8; 16384]
+  let buf: mut [U8; 16384] = unsafe { uninit_array@[U8, 16384]() }
   let mut err = 0i64
   while true {
     let nr = sys_pread_raw(sfd, buf.as_mut_ptr(), 16384u64, -1i64)
@@ -1251,7 +1251,7 @@ pub export "C" fn uv_cwd(buf_opt: Option[Ptr[mut CChar]], size_opt: Option[Ptr[m
   let Some(sz_p) = size_opt else { return UV_EINVAL.to_i32() }
   let cap = unsafe { sz_p.read() }
   if cap == 0u64 { return UV_EINVAL.to_i32() }
-  let tmp: mut [CChar; 1024] = [0i8; 1024]
+  let tmp: mut [CChar; 1024] = unsafe { uninit_array@[CChar, 1024]() }
   let rc = sys_getcwd(tmp.as_mut_ptr(), 1024u64)
   if rc != 0i32 { return rc }
   let slen = cstr_len_ext(tmp.as_ptr(), 1023)

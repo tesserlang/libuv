@@ -86,7 +86,8 @@ pub fn heap_remove_at(heap: mut Vec[TimerNode], heap_pos: mut Vec[I32], pos: Int
   if pos >= new_n { return }
   heap[pos] = last
   set_heap_pos(heap_pos, last.slot_idx, pos)
-  if pos > 0 and timer_node_less(last, heap[(pos - 1) / 2]) {
+  let parent = (pos - 1) / 2
+  if pos > 0 and parent >= 0 and parent < heap.len and timer_node_less(last, heap[parent]) {
     sift_up(heap, heap_pos, pos)
   } else {
     sift_down(heap, heap_pos, pos)
