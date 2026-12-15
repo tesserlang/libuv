@@ -5,3 +5,8 @@ default_target = "llvm"
 allow_effects = []
 allow_unsafe = false
 allow_extern = []
+
+[modules."uv.sys_abi"]
+allow_effects = ["Unsafe"]
+allow_unsafe = true
+allow_extern = ["C"]

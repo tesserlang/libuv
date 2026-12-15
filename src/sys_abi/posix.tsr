@@ -1,0 +1,1012 @@
+/// Quarantined POSIX / Darwin OS backend for `tesser-uv`.
+/// Explicitly allowlisted syscalls in `tesser.toml` under `[modules."uv.sys_abi"]`.
+mod uv.sys_abi
+
+use std.ffi.{CChar, CInt, CLong, CSize, CSSize, CUInt, CULong, CVoid, Ptr}
+use uv.core.io_state.{IoChange}
+use uv.core.types.{
+  IO_CHG_ADD_READ,
+  IO_CHG_ADD_WRITE,
+  IO_CHG_DEL_READ,
+  IO_CHG_DEL_WRITE,
+  IO_DISCONNECT,
+  IO_PROC_EXIT,
+  IO_READ,
+  IO_SIGNAL,
+  IO_WRITE,
+}
+
+pub extern "C" type Timespec = {
+  pub tv_sec: CLong,
+  pub tv_nsec: CLong,
+}
+
+pub extern "C" type MachTimespec = {
+  pub tv_sec: U32,
+  pub tv_nsec: I32,
+}
+
+/// Darwin arm64 `struct stat` (144 bytes, 64-bit inodes).
+pub extern "C" type DarwinStat = {
+  pub st_dev: I32,
+  pub st_mode: U16,
+  pub st_nlink: U16,
+  pub st_ino: U64,
+  pub st_uid: U32,
+  pub st_gid: U32,
+  pub st_rdev: I32,
+  pub _pad0: U32,
+  pub st_atim: Timespec,
+  pub st_mtim: Timespec,
+  pub st_ctim: Timespec,
+  pub st_birthtim: Timespec,
+  pub st_size: I64,
+  pub st_blocks: I64,
+  pub st_blksize: I32,
+  pub st_flags: U32,
+  pub st_gen: U32,
+  pub st_lspare: I32,
+  pub st_qspare: [I64; 2],
+}
+
+pub extern "C" type WinSize = {
+  pub ws_row: U16,
+  pub ws_col: U16,
+  pub ws_xpixel: U16,
+  pub ws_ypixel: U16,
+}
+
+pub extern "C" type Kevent = {
+  pub ident: U64,
+  pub filter: I16,
+  pub flags: U16,
+  pub fflags: U32,
+  pub data: I64,
+  pub udata: U64,
+}
+
+// Darwin arm64 constants verified against system headers
+let CLOCK_MONOTONIC: CInt = 6i32
+let EVFILT_READ: I16 = -1i16
+let EVFILT_WRITE: I16 = -2i16
+let EVFILT_PROC: I16 = -5i16
+let EVFILT_SIGNAL: I16 = -6i16
+let EVFILT_USER: I16 = -10i16
+let EV_ADD: U16 = 1u16
+let EV_DELETE: U16 = 2u16
+let EV_ENABLE: U16 = 4u16
+let EV_ONESHOT: U16 = 0x10u16
+let EV_CLEAR: U16 = 32u16
+let EV_ERROR: U16 = 0x4000u16
+let EV_EOF: U16 = 0x8000u16
+let NOTE_TRIGGER: U32 = 0x0100_0000u32
+let NOTE_EXIT: U32 = 0x8000_0000u32
+let F_GETFL: CInt = 3i32
+let F_SETFL: CInt = 4i32
+let O_NONBLOCK: CInt = 4i32
+let F_SETFD: CInt = 2i32
+let FD_CLOEXEC: CInt = 1i32
+let PTHREAD_MUTEX_RECURSIVE: CInt = 2i32
+
+pub let AF_UNIX: CInt = 1i32
+pub let AF_INET: CInt = 2i32
+pub let AF_INET6: CInt = 30i32
+pub let SOCK_STREAM: CInt = 1i32
+pub let SOCK_DGRAM: CInt = 2i32
+pub let SOL_SOCKET: CInt = 0xFFFFi32
+pub let SO_REUSEADDR: CInt = 0x0004i32
+pub let SO_REUSEPORT: CInt = 0x0200i32
+pub let SO_KEEPALIVE: CInt = 0x0008i32
+pub let SO_BROADCAST: CInt = 0x0020i32
+pub let SO_ERROR: CInt = 0x1007i32
+pub let SO_NOSIGPIPE: CInt = 0x1022i32
+pub let IPPROTO_IP: CInt = 0i32
+pub let IP_TTL: CInt = 4i32
+pub let IPPROTO_TCP: CInt = 6i32
+pub let TCP_NODELAY: CInt = 1i32
+pub let TCP_KEEPALIVE: CInt = 0x10i32
+pub let IPPROTO_IPV6: CInt = 41i32
+pub let IPV6_V6ONLY: CInt = 27i32
+pub let SHUT_WR: CInt = 1i32
+
+extern "C" {
+  fn clock_gettime(clk_id: CInt, tp: Ptr[mut Timespec]) -> CInt
+  fn clock_gettime_nsec_np(clk_id: CInt) -> U64
+  fn kqueue() -> CInt
+  fn kevent(
+    kq: CInt,
+    changelist: Option[Ptr[Kevent]],
+    nchanges: CInt,
+    eventlist: Option[Ptr[mut Kevent]],
+    nevents: CInt,
+    timeout: Option[Ptr[Timespec]],
+  ) -> CInt
+  fn close(fd: CInt) -> CInt
+  fn pipe(fds: Ptr[mut CInt]) -> CInt
+  fn read(fd: CInt, buf: Ptr[mut U8], n: CSize) -> CSSize
+  fn write(fd: CInt, buf: Ptr[U8], n: CSize) -> CSSize
+  fn fcntl(fd: CInt, cmd: CInt, ...) -> CInt
+  fn nanosleep(req: Ptr[Timespec], rem: Option[Ptr[mut Timespec]]) -> CInt
+
+  fn pthread_create(
+    tid: Ptr[mut U64],
+    attr: Option[Ptr[CVoid]],
+    start_routine: extern "C" fn(Option[Ptr[mut CVoid]]) -> Option[Ptr[mut CVoid]],
+    arg: Option[Ptr[mut CVoid]],
+  ) -> CInt
+  fn pthread_join(tid: U64, retval: Option[Ptr[mut Option[Ptr[mut CVoid]]]]) -> CInt
+  fn pthread_self() -> U64
+  fn pthread_equal(t1: U64, t2: U64) -> CInt
+
+  fn pthread_mutex_init(m: Ptr[mut CVoid], attr: Option[Ptr[CVoid]]) -> CInt
+  fn pthread_mutex_destroy(m: Ptr[mut CVoid]) -> CInt
+  fn pthread_mutex_lock(m: Ptr[mut CVoid]) -> CInt
+  fn pthread_mutex_trylock(m: Ptr[mut CVoid]) -> CInt
+  fn pthread_mutex_unlock(m: Ptr[mut CVoid]) -> CInt
+  fn pthread_mutexattr_init(a: Ptr[mut CVoid]) -> CInt
+  fn pthread_mutexattr_settype(a: Ptr[mut CVoid], kind: CInt) -> CInt
+  fn pthread_mutexattr_destroy(a: Ptr[mut CVoid]) -> CInt
+
+  fn pthread_rwlock_init(rw: Ptr[mut CVoid], attr: Option[Ptr[CVoid]]) -> CInt
+  fn pthread_rwlock_destroy(rw: Ptr[mut CVoid]) -> CInt
+  fn pthread_rwlock_rdlock(rw: Ptr[mut CVoid]) -> CInt
+  fn pthread_rwlock_tryrdlock(rw: Ptr[mut CVoid]) -> CInt
+  fn pthread_rwlock_wrlock(rw: Ptr[mut CVoid]) -> CInt
+  fn pthread_rwlock_trywrlock(rw: Ptr[mut CVoid]) -> CInt
+  fn pthread_rwlock_unlock(rw: Ptr[mut CVoid]) -> CInt
+
+  fn pthread_cond_init(c: Ptr[mut CVoid], attr: Option[Ptr[CVoid]]) -> CInt
+  fn pthread_cond_destroy(c: Ptr[mut CVoid]) -> CInt
+  fn pthread_cond_signal(c: Ptr[mut CVoid]) -> CInt
+  fn pthread_cond_broadcast(c: Ptr[mut CVoid]) -> CInt
+  fn pthread_cond_wait(c: Ptr[mut CVoid], m: Ptr[mut CVoid]) -> CInt
+  fn pthread_cond_timedwait(c: Ptr[mut CVoid], m: Ptr[mut CVoid], abstime: Ptr[Timespec]) -> CInt
+
+  fn pthread_once(once_guard: Ptr[mut CVoid], cb: extern "C" fn() -> Unit) -> CInt
+  fn pthread_key_create(key: Ptr[mut U64], dtor: Option[Ptr[CVoid]]) -> CInt
+  fn pthread_key_delete(key: U64) -> CInt
+  fn pthread_getspecific(key: U64) -> Option[Ptr[mut CVoid]]
+  fn pthread_setspecific(key: U64, val: Option[Ptr[mut CVoid]]) -> CInt
+
+  fn tesser_uv_default_loop_slot() -> Ptr[mut CVoid]
+  fn tesser_uv_default_loop_state() -> Ptr[mut CInt]
+
+  fn task_self_trap() -> U32
+  fn semaphore_create(task: U32, sem: Ptr[mut U32], policy: CInt, value: CInt) -> CInt
+  fn semaphore_destroy(task: U32, sem: U32) -> CInt
+  fn semaphore_signal(sem: U32) -> CInt
+  fn semaphore_wait(sem: U32) -> CInt
+  fn semaphore_timedwait(sem: U32, wait_time: MachTimespec) -> CInt
+
+  // Darwin errno + BSD sockets + IP address formatting
+  fn tesser_uv_errno() -> CInt
+  fn socket(domain: CInt, socktype: CInt, proto: CInt) -> CInt
+  fn socketpair(domain: CInt, socktype: CInt, proto: CInt, sv: Ptr[mut CInt]) -> CInt
+  fn bind(fd: CInt, addr: Ptr[CVoid], addrlen: U32) -> CInt
+  fn listen(fd: CInt, backlog: CInt) -> CInt
+  fn accept(fd: CInt, addr: Option[Ptr[mut CVoid]], addrlen: Option[Ptr[mut U32]]) -> CInt
+  fn connect(fd: CInt, addr: Ptr[CVoid], addrlen: U32) -> CInt
+  fn shutdown(fd: CInt, how: CInt) -> CInt
+  fn setsockopt(fd: CInt, level: CInt, optname: CInt, optval: Ptr[CVoid], optlen: U32) -> CInt
+  fn getsockopt(fd: CInt, level: CInt, optname: CInt, optval: Ptr[mut CVoid], optlen: Ptr[mut U32]) -> CInt
+  fn getsockname(fd: CInt, addr: Ptr[mut CVoid], addrlen: Ptr[mut U32]) -> CInt
+  fn getpeername(fd: CInt, addr: Ptr[mut CVoid], addrlen: Ptr[mut U32]) -> CInt
+  fn sendto(
+    fd: CInt,
+    buf: Ptr[CVoid],
+    len: CSize,
+    flags: CInt,
+    addr: Option[Ptr[CVoid]],
+    addrlen: U32,
+  ) -> CSSize
+  fn recvfrom(
+    fd: CInt,
+    buf: Ptr[mut CVoid],
+    len: CSize,
+    flags: CInt,
+    addr: Option[Ptr[mut CVoid]],
+    addrlen: Option[Ptr[mut U32]],
+  ) -> CSSize
+  fn inet_pton(af: CInt, src: Ptr[CChar], dst: Ptr[mut CVoid]) -> CInt
+  fn inet_ntop(af: CInt, src: Ptr[CVoid], dst: Ptr[mut CChar], size: U32) -> Option[Ptr[CChar]]
+  fn unlink(path: Ptr[CChar]) -> CInt
+
+  // Phase 3: Filesystem, DNS, Signals, Processes, TTY
+  fn open(path: Ptr[CChar], oflag: CInt, ...) -> CInt
+  fn pread(fd: CInt, buf: Ptr[mut U8], n: CSize, offset: I64) -> CSSize
+  fn pwrite(fd: CInt, buf: Ptr[U8], n: CSize, offset: I64) -> CSSize
+  fn stat(path: Ptr[CChar], st: Ptr[mut DarwinStat]) -> CInt
+  fn lstat(path: Ptr[CChar], st: Ptr[mut DarwinStat]) -> CInt
+  fn tesser_uv_fstat(fd: CInt, st: Ptr[mut DarwinStat]) -> CInt
+  fn mkdir(path: Ptr[CChar], mode: U16) -> CInt
+  fn rmdir(path: Ptr[CChar]) -> CInt
+  fn rename(old_path: Ptr[CChar], new_path: Ptr[CChar]) -> CInt
+  fn fsync(fd: CInt) -> CInt
+  fn ftruncate(fd: CInt, length: I64) -> CInt
+  fn access(path: Ptr[CChar], amode: CInt) -> CInt
+  fn chmod(path: Ptr[CChar], mode: U16) -> CInt
+  fn fchmod(fd: CInt, mode: U16) -> CInt
+  fn link(path1: Ptr[CChar], path2: Ptr[CChar]) -> CInt
+  fn symlink(path1: Ptr[CChar], path2: Ptr[CChar]) -> CInt
+  fn readlink(path: Ptr[CChar], buf: Ptr[mut CChar], bufsiz: CSize) -> CSSize
+  fn tesser_uv_realpath(path: Ptr[CChar], resolved: Ptr[mut CChar]) -> Option[Ptr[mut CChar]]
+  fn getcwd(buf: Ptr[mut CChar], size: CSize) -> Option[Ptr[mut CChar]]
+  fn chdir(path: Ptr[CChar]) -> CInt
+  fn getenv(name: Ptr[CChar]) -> Option[Ptr[CChar]]
+  fn isatty(fd: CInt) -> CInt
+  fn ioctl(fd: CInt, req: CULong, ...) -> CInt
+
+  fn getpid() -> CInt
+  fn getppid() -> CInt
+  fn kill(pid: CInt, sig: CInt) -> CInt
+  fn waitpid(pid: CInt, stat_loc: Ptr[mut CInt], options: CInt) -> CInt
+  fn signal(sig: CInt, sig_fn: U64) -> U64
+
+  fn getaddrinfo(
+    node: Option[Ptr[CChar]],
+    service: Option[Ptr[CChar]],
+    hints: Option[Ptr[CVoid]],
+    res: Ptr[mut U64],
+  ) -> CInt
+  fn freeaddrinfo(ai: Ptr[mut CVoid])
+  fn getnameinfo(
+    sa: Ptr[CVoid],
+    salen: U32,
+    host: Option[Ptr[mut CChar]],
+    hostlen: U32,
+    serv: Option[Ptr[mut CChar]],
+    servlen: U32,
+    flags: CInt,
+  ) -> CInt
+
+  fn _NSGetEnviron() -> Ptr[mut U64]
+  fn posix_spawn_file_actions_init(fa: Ptr[mut U64]) -> CInt
+  fn posix_spawn_file_actions_destroy(fa: Ptr[mut U64]) -> CInt
+  fn posix_spawn_file_actions_adddup2(fa: Ptr[mut U64], fd: CInt, newfd: CInt) -> CInt
+  fn posix_spawn_file_actions_addclose(fa: Ptr[mut U64], fd: CInt) -> CInt
+  fn posix_spawn_file_actions_addopen(
+    fa: Ptr[mut U64],
+    fd: CInt,
+    path: Ptr[CChar],
+    oflag: CInt,
+    mode: U16,
+  ) -> CInt
+  fn posix_spawn_file_actions_addchdir_np(fa: Ptr[mut U64], path: Ptr[CChar]) -> CInt
+  fn posix_spawnp(
+    pid: Ptr[mut CInt],
+    file: Ptr[CChar],
+    file_actions: Option[Ptr[U64]],
+    attrp: Option[Ptr[CVoid]],
+    argv: Ptr[CVoid],
+    envp: Option[Ptr[CVoid]],
+  ) -> CInt
+}
+
+pub fn sys_default_loop_slot() -> Ptr[mut CVoid] = unsafe { tesser_uv_default_loop_slot() }
+pub fn sys_default_loop_state() -> Ptr[mut CInt] = unsafe { tesser_uv_default_loop_state() }
+
+/// Returns monotonic high-resolution timestamp in nanoseconds (`uv_hrtime`).
+pub fn sys_hrtime_ns() -> U64 = unsafe { clock_gettime_nsec_np(CLOCK_MONOTONIC) }
+
+/// Fills `(rc, tv_sec, tv_nsec)` for `uv_clock_gettime` (`0`=monotonic, `1`=realtime).
+pub fn sys_clock_gettime(clock_id: CInt) -> (CInt, I64, I32) {
+  let cid = if clock_id == 0i32 {
+    CLOCK_MONOTONIC
+  } else if clock_id == 1i32 {
+    0i32
+  } else {
+    return (-22i32, 0i64, 0i32)
+  }
+  let ts: mut [Timespec; 1] = [Timespec { tv_sec: 0i64, tv_nsec: 0i64 }]
+  let r = unsafe { clock_gettime(cid, ts.as_mut_ptr()) }
+  if r != 0i32 { return (-22i32, 0i64, 0i32) }
+  (0i32, ts[0].tv_sec, ts[0].tv_nsec.to_i32())
+}
+
+/// Returns monotonic loop timestamp in milliseconds (`uv_now`).
+pub fn sys_now_ms() -> U64 = sys_hrtime_ns() / 1_000_000u64
+
+/// Sleeps for `msec` milliseconds using `nanosleep`.
+pub fn sys_sleep_ms(msec: U32) {
+  let ms = msec.to_u64()
+  let req: mut [Timespec; 1] = [Timespec {
+    tv_sec: (ms / 1000u64).to_i64(),
+    tv_nsec: ((ms % 1000u64) * 1_000_000u64).to_i64(),
+  }]
+  let rem: mut [Timespec; 1] = [Timespec { tv_sec: 0i64, tv_nsec: 0i64 }]
+  let mut r = unsafe { nanosleep(req.as_ptr(), Some(rem.as_mut_ptr())) }
+  while r != 0i32 {
+    req[0] = rem[0]
+    if req[0].tv_sec <= 0i64 and req[0].tv_nsec <= 0i64 { break }
+    r = unsafe { nanosleep(req.as_ptr(), Some(rem.as_mut_ptr())) }
+  }
+}
+
+fn set_nonblock_cloexec(fd: CInt) {
+  let flags = unsafe { fcntl(fd, F_GETFL, 0i32) }
+  if flags >= 0i32 {
+    let _ = unsafe { fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+  }
+  let _ = unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) }
+}
+
+/// Creates a Darwin `kqueue` fd with an `EVFILT_USER` (`EV_ADD | EV_ENABLE | EV_CLEAR`)
+/// wake-up event registered — zero wake-pipe fds, zero `read()`/`write()` syscalls.
+pub fn sys_poller_init() -> CInt {
+  let kq = unsafe { kqueue() }
+  if kq < 0i32 { return -1i32 }
+  let _ = unsafe { fcntl(kq, F_SETFD, FD_CLOEXEC) }
+  let ev: [Kevent; 1] = [Kevent {
+    ident: 1u64,
+    filter: EVFILT_USER,
+    flags: EV_ADD | EV_ENABLE | EV_CLEAR,
+    fflags: 0u32,
+    data: 0i64,
+    udata: 0u64,
+  }]
+  if unsafe { kevent(kq, Some(ev.as_ptr()), 1i32, None, 0i32, None) } < 0i32 {
+    let _ = unsafe { close(kq) }
+    return -1i32
+  }
+  kq
+}
+
+pub fn sys_poller_close(kq: CInt) {
+  if kq >= 0i32 { let _ = unsafe { close(kq) } }
+}
+
+/// Thread-safe, single-syscall `EVFILT_USER` wake trigger onto `kq`.
+pub fn sys_poller_wake(kq: CInt) {
+  if kq < 0i32 { return }
+  let ev: [Kevent; 1] = [Kevent {
+    ident: 1u64,
+    filter: EVFILT_USER,
+    flags: 0u16,
+    fflags: NOTE_TRIGGER,
+    data: 0i64,
+    udata: 0u64,
+  }]
+  let _ = unsafe { kevent(kq, Some(ev.as_ptr()), 1i32, None, 0i32, None) }
+}
+
+/// Blocks in `kevent` for up to `timeout_ms` ms (`-1` = infinite, `0` = immediate poll).
+/// Uses a 1-event stack buffer (32 bytes) when only waiting on `EVFILT_USER` / timeout.
+pub fn sys_poller_wait(kq: CInt, timeout_ms: Int) -> CInt {
+  if kq < 0i32 { return 0i32 }
+  let events: mut [Kevent; 1] = [Kevent {
+    ident: 0u64,
+    filter: 0i16,
+    flags: 0u16,
+    fflags: 0u32,
+    data: 0i64,
+    udata: 0u64,
+  }]
+  if timeout_ms < 0 {
+    unsafe { kevent(kq, None, 0i32, Some(events.as_mut_ptr()), 1i32, None) }
+  } else {
+    let ms = timeout_ms.to_u64()
+    let ts: [Timespec; 1] = [Timespec {
+      tv_sec: (ms / 1000u64).to_i64(),
+      tv_nsec: ((ms % 1000u64) * 1_000_000u64).to_i64(),
+    }]
+    unsafe { kevent(kq, None, 0i32, Some(events.as_mut_ptr()), 1i32, Some(ts.as_ptr())) }
+  }
+}
+
+// --- POSIX Sync & Thread Primitives ---
+
+pub fn sys_mutex_init(m: Ptr[mut CVoid]) -> CInt =
+  0i32 - unsafe { pthread_mutex_init(m, None) }
+
+pub fn sys_mutex_init_recursive(m: Ptr[mut CVoid]) -> CInt {
+  let attr: mut [U64; 4] = [0u64; 4]
+  let ap = unsafe { attr.as_mut_ptr().cast@[CVoid]() }
+  let r1 = unsafe { pthread_mutexattr_init(ap) }
+  if r1 != 0i32 { return 0i32 - r1 }
+  let r2 = unsafe { pthread_mutexattr_settype(ap, PTHREAD_MUTEX_RECURSIVE) }
+  if r2 != 0i32 {
+    let _ = unsafe { pthread_mutexattr_destroy(ap) }
+    return 0i32 - r2
+  }
+  let r3 = unsafe { pthread_mutex_init(m, Some(ap.as_const())) }
+  let _ = unsafe { pthread_mutexattr_destroy(ap) }
+  0i32 - r3
+}
+
+pub fn sys_mutex_destroy(m: Ptr[mut CVoid]) { let _ = unsafe { pthread_mutex_destroy(m) } }
+pub fn sys_mutex_lock(m: Ptr[mut CVoid]) { let _ = unsafe { pthread_mutex_lock(m) } }
+pub fn sys_mutex_trylock(m: Ptr[mut CVoid]) -> CInt {
+  let r = unsafe { pthread_mutex_trylock(m) }
+  if r == 0i32 { 0i32 } else { 0i32 - r }
+}
+pub fn sys_mutex_unlock(m: Ptr[mut CVoid]) { let _ = unsafe { pthread_mutex_unlock(m) } }
+
+pub fn sys_rwlock_init(rw: Ptr[mut CVoid]) -> CInt = 0i32 - unsafe { pthread_rwlock_init(rw, None) }
+pub fn sys_rwlock_destroy(rw: Ptr[mut CVoid]) { let _ = unsafe { pthread_rwlock_destroy(rw) } }
+pub fn sys_rwlock_rdlock(rw: Ptr[mut CVoid]) { let _ = unsafe { pthread_rwlock_rdlock(rw) } }
+pub fn sys_rwlock_tryrdlock(rw: Ptr[mut CVoid]) -> CInt {
+  let r = unsafe { pthread_rwlock_tryrdlock(rw) }
+  if r == 0i32 { 0i32 } else { 0i32 - r }
+}
+pub fn sys_rwlock_wrlock(rw: Ptr[mut CVoid]) { let _ = unsafe { pthread_rwlock_wrlock(rw) } }
+pub fn sys_rwlock_trywrlock(rw: Ptr[mut CVoid]) -> CInt {
+  let r = unsafe { pthread_rwlock_trywrlock(rw) }
+  if r == 0i32 { 0i32 } else { 0i32 - r }
+}
+pub fn sys_rwlock_unlock(rw: Ptr[mut CVoid]) { let _ = unsafe { pthread_rwlock_unlock(rw) } }
+
+pub fn sys_cond_init(c: Ptr[mut CVoid]) -> CInt = 0i32 - unsafe { pthread_cond_init(c, None) }
+pub fn sys_cond_destroy(c: Ptr[mut CVoid]) { let _ = unsafe { pthread_cond_destroy(c) } }
+pub fn sys_cond_signal(c: Ptr[mut CVoid]) { let _ = unsafe { pthread_cond_signal(c) } }
+pub fn sys_cond_broadcast(c: Ptr[mut CVoid]) { let _ = unsafe { pthread_cond_broadcast(c) } }
+pub fn sys_cond_wait(c: Ptr[mut CVoid], m: Ptr[mut CVoid]) { let _ = unsafe { pthread_cond_wait(c, m) } }
+
+pub fn sys_cond_timedwait(c: Ptr[mut CVoid], m: Ptr[mut CVoid], timeout_ns: U64) -> CInt {
+  let ts: mut [Timespec; 1] = [Timespec { tv_sec: 0i64, tv_nsec: 0i64 }]
+  let _ = unsafe { clock_gettime(0i32, ts.as_mut_ptr()) }
+  let total_ns = ts[0].tv_nsec.to_u64().wrapping_add(timeout_ns % 1_000_000_000u64)
+  let add_sec = (timeout_ns / 1_000_000_000u64) + (total_ns / 1_000_000_000u64)
+  ts[0] = Timespec {
+    tv_sec: ts[0].tv_sec + add_sec.to_i64(),
+    tv_nsec: (total_ns % 1_000_000_000u64).to_i64(),
+  }
+  let r = unsafe { pthread_cond_timedwait(c, m, ts.as_ptr()) }
+  if r == 0i32 { 0i32 } else { 0i32 - r }
+}
+
+pub fn sys_once(once_guard: Ptr[mut CVoid], cb: extern "C" fn() -> Unit) {
+  let _ = unsafe { pthread_once(once_guard, cb) }
+}
+
+pub fn sys_key_create(key: Ptr[mut U64]) -> CInt = 0i32 - unsafe { pthread_key_create(key, None) }
+pub fn sys_key_delete(key: U64) { let _ = unsafe { pthread_key_delete(key) } }
+pub fn sys_key_get(key: U64) -> Option[Ptr[mut CVoid]] = unsafe { pthread_getspecific(key) }
+pub fn sys_key_set(key: U64, val: Option[Ptr[mut CVoid]]) { let _ = unsafe { pthread_setspecific(key, val) } }
+
+pub fn sys_thread_create(
+  tid: Ptr[mut U64],
+  entry: extern "C" fn(Option[Ptr[mut CVoid]]) -> Option[Ptr[mut CVoid]],
+  arg: Option[Ptr[mut CVoid]],
+) -> CInt = 0i32 - unsafe { pthread_create(tid, None, entry, arg) }
+
+pub fn sys_thread_self() -> U64 = unsafe { pthread_self() }
+pub fn sys_thread_join(tid: U64) -> CInt = 0i32 - unsafe { pthread_join(tid, None) }
+pub fn sys_thread_equal(t1: U64, t2: U64) -> CInt = unsafe { pthread_equal(t1, t2) }
+
+pub fn sys_sem_init(sem: Ptr[mut U32], value: CUInt) -> CInt {
+  let task = unsafe { task_self_trap() }
+  let err = unsafe { semaphore_create(task, sem, 0i32, value.to_i32()) }
+  if err == 0i32 { return 0i32 }
+  if err == 4i32 { return -22i32 }
+  if err == 6i32 { return -12i32 }
+  -22i32
+}
+
+pub fn sys_sem_destroy(sem: U32) {
+  let task = unsafe { task_self_trap() }
+  let _ = unsafe { semaphore_destroy(task, sem) }
+}
+
+pub fn sys_sem_post(sem: U32) {
+  let _ = unsafe { semaphore_signal(sem) }
+}
+
+pub fn sys_sem_wait(sem: U32) {
+  let mut r = unsafe { semaphore_wait(sem) }
+  while r == 14i32 {
+    r = unsafe { semaphore_wait(sem) }
+  }
+}
+
+pub fn sys_sem_trywait(sem: U32) -> CInt {
+  let err = unsafe { semaphore_timedwait(sem, MachTimespec { tv_sec: 0u32, tv_nsec: 0i32 }) }
+  if err == 0i32 { return 0i32 }
+  if err == 49i32 { return -35i32 }
+  -22i32
+}
+
+// --- POSIX / Darwin Networking & Batched kqueue I/O ---
+
+/// Returns the negative libuv error code corresponding to the current thread's `errno`.
+pub fn sys_neg_errno() -> CInt {
+  let e = unsafe { tesser_uv_errno() }
+  if e <= 0i32 { -22i32 } else { 0i32 - e }
+}
+
+pub fn sys_close_fd(fd: CInt) {
+  if fd >= 0i32 { let _ = unsafe { close(fd) } }
+}
+
+pub fn sys_set_nonblock(fd: CInt, nonblock: Bool) -> CInt {
+  let flags = unsafe { fcntl(fd, F_GETFL, 0i32) }
+  if flags < 0i32 { return sys_neg_errno() }
+  let next = if nonblock { flags | O_NONBLOCK } else { flags & (-1i32 ^ O_NONBLOCK) }
+  if unsafe { fcntl(fd, F_SETFL, next) } < 0i32 { return sys_neg_errno() }
+  0i32
+}
+
+pub fn sys_prepare_socket(fd: CInt) {
+  set_nonblock_cloexec(fd)
+  let on: [CInt; 1] = [1i32]
+  let _ = unsafe { setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, on.as_ptr().cast@[CVoid](), 4u32) }
+}
+
+/// Creates a non-blocking, close-on-exec, `SO_NOSIGPIPE` socket; returns fd >= 0 or negative UV error.
+pub fn sys_socket(domain: CInt, socktype: CInt, proto: CInt) -> CInt {
+  let fd = unsafe { socket(domain, socktype, proto) }
+  if fd < 0i32 { return sys_neg_errno() }
+  sys_prepare_socket(fd)
+  fd
+}
+
+pub fn sys_pipe_pair(flags0: CInt, flags1: CInt) -> (CInt, CInt, CInt) {
+  let fds: mut [CInt; 2] = [-1i32, -1i32]
+  if unsafe { pipe(fds.as_mut_ptr()) } != 0i32 {
+    return (sys_neg_errno(), -1i32, -1i32)
+  }
+  let _ = unsafe { fcntl(fds[0], F_SETFD, FD_CLOEXEC) }
+  let _ = unsafe { fcntl(fds[1], F_SETFD, FD_CLOEXEC) }
+  if (flags0 & 0x40i32) != 0i32 { let _ = sys_set_nonblock(fds[0], true) }
+  if (flags1 & 0x40i32) != 0i32 { let _ = sys_set_nonblock(fds[1], true) }
+  (0i32, fds[0], fds[1])
+}
+
+pub fn sys_setsockopt_int(fd: CInt, level: CInt, optname: CInt, val: CInt) -> CInt {
+  let v: [CInt; 1] = [val]
+  if unsafe { setsockopt(fd, level, optname, v.as_ptr().cast@[CVoid](), 4u32) } < 0i32 {
+    return sys_neg_errno()
+  }
+  0i32
+}
+
+pub fn sys_get_so_error(fd: CInt) -> CInt {
+  let err: mut [CInt; 1] = [0i32]
+  let len: mut [U32; 1] = [4u32]
+  if unsafe {
+    getsockopt(fd, SOL_SOCKET, SO_ERROR, err.as_mut_ptr().cast@[CVoid](), len.as_mut_ptr())
+  } < 0i32 {
+    return sys_neg_errno()
+  }
+  let e = err[0]
+  if e == 0i32 { 0i32 } else { 0i32 - e }
+}
+
+pub fn sys_bind(fd: CInt, addr: Ptr[CVoid], addrlen: U32) -> CInt {
+  if unsafe { bind(fd, addr, addrlen) } < 0i32 { return sys_neg_errno() }
+  0i32
+}
+
+pub fn sys_listen(fd: CInt, backlog: CInt) -> CInt {
+  if unsafe { listen(fd, backlog) } < 0i32 { return sys_neg_errno() }
+  0i32
+}
+
+pub fn sys_accept(fd: CInt) -> CInt {
+  let cfd = unsafe { accept(fd, None, None) }
+  if cfd < 0i32 { return sys_neg_errno() }
+  sys_prepare_socket(cfd)
+  cfd
+}
+
+pub fn sys_connect(fd: CInt, addr: Ptr[CVoid], addrlen: U32) -> CInt {
+  if unsafe { connect(fd, addr, addrlen) } < 0i32 { return sys_neg_errno() }
+  0i32
+}
+
+pub fn sys_shutdown_wr(fd: CInt) -> CInt {
+  if unsafe { shutdown(fd, SHUT_WR) } < 0i32 { return sys_neg_errno() }
+  0i32
+}
+
+pub fn sys_getsockname(fd: CInt, addr: Ptr[mut CVoid], len: Ptr[mut U32]) -> CInt {
+  if unsafe { getsockname(fd, addr, len) } < 0i32 { return sys_neg_errno() }
+  0i32
+}
+
+pub fn sys_getpeername(fd: CInt, addr: Ptr[mut CVoid], len: Ptr[mut U32]) -> CInt {
+  if unsafe { getpeername(fd, addr, len) } < 0i32 { return sys_neg_errno() }
+  0i32
+}
+
+pub fn sys_read_raw(fd: CInt, buf: Ptr[mut U8], len: CSize) -> CSSize {
+  let n = unsafe { read(fd, buf, len) }
+  if n < 0i64 { return sys_neg_errno().to_i64() }
+  n
+}
+
+pub fn sys_write_raw(fd: CInt, buf: Ptr[U8], len: CSize) -> CSSize {
+  let n = unsafe { write(fd, buf, len) }
+  if n < 0i64 { return sys_neg_errno().to_i64() }
+  n
+}
+
+pub fn sys_sendto_raw(
+  fd: CInt,
+  buf: Ptr[CVoid],
+  len: CSize,
+  addr: Option[Ptr[CVoid]],
+  addrlen: U32,
+) -> CSSize {
+  let n = unsafe { sendto(fd, buf, len, 0i32, addr, addrlen) }
+  if n < 0i64 { return sys_neg_errno().to_i64() }
+  n
+}
+
+pub fn sys_recvfrom_raw(
+  fd: CInt,
+  buf: Ptr[mut CVoid],
+  len: CSize,
+  addr: Option[Ptr[mut CVoid]],
+  addrlen: Option[Ptr[mut U32]],
+) -> CSSize {
+  let n = unsafe { recvfrom(fd, buf, len, 0i32, addr, addrlen) }
+  if n < 0i64 { return sys_neg_errno().to_i64() }
+  n
+}
+
+pub fn sys_inet_pton(af: CInt, src: Ptr[CChar], dst: Ptr[mut CVoid]) -> CInt {
+  let r = unsafe { inet_pton(af, src, dst) }
+  if r == 1i32 { return 0i32 }
+  if r == 0i32 { return -22i32 } // UV_EINVAL
+  sys_neg_errno()
+}
+
+pub fn sys_inet_ntop(af: CInt, src: Ptr[CVoid], dst: Ptr[mut CChar], size: U32) -> CInt {
+  match unsafe { inet_ntop(af, src, dst, size) } {
+    Some(_) => 0i32,
+    None => sys_neg_errno(),
+  }
+}
+
+pub fn sys_unlink(path: Ptr[CChar]) {
+  let _ = unsafe { unlink(path) }
+}
+
+/// Submits batched `IoChange` filter updates and waits for up to 64 ready kqueue events
+/// in a single `kevent()` syscall. Returns `(fd, ready_mask)` pairs (excluding `EVFILT_USER`).
+pub fn sys_poller_poll_io(
+  kq: CInt,
+  changes: rd Vec[IoChange],
+  timeout_ms: Int,
+) -> Vec[(I32, U32)] {
+  let out: mut Vec[(I32, U32)] = []
+  if kq < 0i32 { return out }
+
+  // Build changelist in chunks of up to 64 (flush overflow first if > 64)
+  let chg_buf: mut [Kevent; 64] = [Kevent {
+    ident: 0u64,
+    filter: 0i16,
+    flags: 0u16,
+    fflags: 0u32,
+    data: 0i64,
+    udata: 0u64,
+  }; 64]
+  let mut nchg = 0
+  let mut ci = 0
+  while ci < changes.len {
+    let c = changes[ci]
+    let (filt, flg) = if c.op == IO_CHG_ADD_READ {
+      (EVFILT_READ, EV_ADD | EV_ENABLE)
+    } else if c.op == IO_CHG_DEL_READ {
+      (EVFILT_READ, EV_DELETE)
+    } else if c.op == IO_CHG_ADD_WRITE {
+      (EVFILT_WRITE, EV_ADD | EV_ENABLE)
+    } else {
+      (EVFILT_WRITE, EV_DELETE)
+    }
+    if nchg < 64 {
+      chg_buf[nchg] = Kevent {
+        ident: c.fd.to_u64(),
+        filter: filt,
+        flags: flg,
+        fflags: 0u32,
+        data: 0i64,
+        udata: 0u64,
+      }
+      nchg += 1
+    }
+    if nchg == 64 and ci + 1 < changes.len {
+      let _ = unsafe { kevent(kq, Some(chg_buf.as_ptr()), 64i32, None, 0i32, None) }
+      nchg = 0
+    }
+    ci += 1
+  }
+
+  let events: mut [Kevent; 64] = [Kevent {
+    ident: 0u64,
+    filter: 0i16,
+    flags: 0u16,
+    fflags: 0u32,
+    data: 0i64,
+    udata: 0u64,
+  }; 64]
+  let chg_opt = if nchg > 0 { Some(chg_buf.as_ptr()) } else { None }
+  let nev = if timeout_ms < 0 {
+    unsafe { kevent(kq, chg_opt, nchg.to_i32(), Some(events.as_mut_ptr()), 64i32, None) }
+  } else {
+    let ms = timeout_ms.to_u64()
+    let ts: [Timespec; 1] = [Timespec {
+      tv_sec: (ms / 1000u64).to_i64(),
+      tv_nsec: ((ms % 1000u64) * 1_000_000u64).to_i64(),
+    }]
+    unsafe {
+      kevent(kq, chg_opt, nchg.to_i32(), Some(events.as_mut_ptr()), 64i32, Some(ts.as_ptr()))
+    }
+  }
+  let mut ei = 0
+  let n_ready = nev.to_int()
+  while ei < n_ready and ei < 64 {
+    let ev = events[ei]
+    if ev.filter != EVFILT_USER {
+      let is_err = (ev.flags & EV_ERROR) != 0u16
+      if not is_err or ev.data == 0i64 {
+        let fd = ev.ident.to_i32()
+        let mut mask = 0u32
+        if ev.filter == EVFILT_READ {
+          mask = IO_READ
+          if (ev.flags & EV_EOF) != 0u16 {
+            mask = mask | IO_DISCONNECT
+          }
+        } else if ev.filter == EVFILT_WRITE {
+          mask = IO_WRITE
+          if (ev.flags & EV_EOF) != 0u16 {
+            mask = mask | IO_DISCONNECT
+          }
+        } else if ev.filter == EVFILT_SIGNAL {
+          mask = IO_SIGNAL
+        } else if ev.filter == EVFILT_PROC {
+          mask = IO_PROC_EXIT
+        }
+        if mask != 0u32 {
+          out.push((fd, mask))
+        }
+      }
+    }
+    ei += 1
+  }
+  out
+}
+
+// --- Phase 3: Darwin kqueue Signal/Process, Filesystem, DNS, Spawn, and TTY Wrappers ---
+
+pub fn sys_kqueue_add_signal(kq: CInt, signum: CInt) -> CInt {
+  let _ = unsafe { signal(signum, 1u64) } // SIG_IGN so kqueue receives EVFILT_SIGNAL
+  let ev: [Kevent; 1] = [Kevent {
+    ident: signum.to_u64(),
+    filter: EVFILT_SIGNAL,
+    flags: EV_ADD | EV_ENABLE,
+    fflags: 0u32,
+    data: 0i64,
+    udata: 0u64,
+  }]
+  if unsafe { kevent(kq, Some(ev.as_ptr()), 1i32, None, 0i32, None) } < 0i32 {
+    return sys_neg_errno()
+  }
+  0i32
+}
+
+pub fn sys_kqueue_del_signal(kq: CInt, signum: CInt) {
+  let ev: [Kevent; 1] = [Kevent {
+    ident: signum.to_u64(),
+    filter: EVFILT_SIGNAL,
+    flags: EV_DELETE,
+    fflags: 0u32,
+    data: 0i64,
+    udata: 0u64,
+  }]
+  let _ = unsafe { kevent(kq, Some(ev.as_ptr()), 1i32, None, 0i32, None) }
+  let _ = unsafe { signal(signum, 0u64) } // restore SIG_DFL
+}
+
+/// Registers `EVFILT_PROC | NOTE_EXIT` on `pid`; returns `0` if registered, `-3` (`ESRCH`) if already exited.
+pub fn sys_kqueue_watch_proc(kq: CInt, pid: CInt) -> CInt {
+  let ev: [Kevent; 1] = [Kevent {
+    ident: pid.to_u64(),
+    filter: EVFILT_PROC,
+    flags: EV_ADD | EV_ENABLE | EV_ONESHOT,
+    fflags: NOTE_EXIT,
+    data: 0i64,
+    udata: 0u64,
+  }]
+  if unsafe { kevent(kq, Some(ev.as_ptr()), 1i32, None, 0i32, None) } < 0i32 {
+    return sys_neg_errno()
+  }
+  0i32
+}
+
+pub fn sys_open(path: Ptr[CChar], flags: CInt, mode: CInt) -> CInt {
+  let fd = unsafe { open(path, flags, mode) }
+  if fd < 0i32 { return sys_neg_errno() }
+  fd
+}
+
+pub fn sys_pread_raw(fd: CInt, buf: Ptr[mut U8], len: CSize, offset: I64) -> CSSize {
+  let n = if offset < 0i64 {
+    unsafe { read(fd, buf, len) }
+  } else {
+    unsafe { pread(fd, buf, len, offset) }
+  }
+  if n < 0i64 { return sys_neg_errno().to_i64() }
+  n
+}
+
+pub fn sys_pwrite_raw(fd: CInt, buf: Ptr[U8], len: CSize, offset: I64) -> CSSize {
+  let n = if offset < 0i64 {
+    unsafe { write(fd, buf, len) }
+  } else {
+    unsafe { pwrite(fd, buf, len, offset) }
+  }
+  if n < 0i64 { return sys_neg_errno().to_i64() }
+  n
+}
+
+pub fn sys_stat(path: Ptr[CChar], st: Ptr[mut DarwinStat]) -> CInt {
+  if unsafe { stat(path, st) } < 0i32 { return sys_neg_errno() }
+  0i32
+}
+
+pub fn sys_lstat(path: Ptr[CChar], st: Ptr[mut DarwinStat]) -> CInt {
+  if unsafe { lstat(path, st) } < 0i32 { return sys_neg_errno() }
+  0i32
+}
+
+pub fn sys_fstat(fd: CInt, st: Ptr[mut DarwinStat]) -> CInt {
+  if unsafe { tesser_uv_fstat(fd, st) } < 0i32 { return sys_neg_errno() }
+  0i32
+}
+
+pub fn sys_unlink_rc(path: Ptr[CChar]) -> CInt {
+  if unsafe { unlink(path) } < 0i32 { return sys_neg_errno() }
+  0i32
+}
+
+pub fn sys_mkdir(path: Ptr[CChar], mode: CInt) -> CInt {
+  if unsafe { mkdir(path, mode.to_u16()) } < 0i32 { return sys_neg_errno() }
+  0i32
+}
+
+pub fn sys_rmdir(path: Ptr[CChar]) -> CInt {
+  if unsafe { rmdir(path) } < 0i32 { return sys_neg_errno() }
+  0i32
+}
+
+pub fn sys_rename(old_p: Ptr[CChar], new_p: Ptr[CChar]) -> CInt {
+  if unsafe { rename(old_p, new_p) } < 0i32 { return sys_neg_errno() }
+  0i32
+}
+
+pub fn sys_fsync(fd: CInt) -> CInt {
+  if unsafe { fsync(fd) } < 0i32 { return sys_neg_errno() }
+  0i32
+}
+
+pub fn sys_ftruncate(fd: CInt, length: I64) -> CInt {
+  if unsafe { ftruncate(fd, length) } < 0i32 { return sys_neg_errno() }
+  0i32
+}
+
+pub fn sys_access(path: Ptr[CChar], mode: CInt) -> CInt {
+  if unsafe { access(path, mode) } < 0i32 { return sys_neg_errno() }
+  0i32
+}
+
+pub fn sys_chmod(path: Ptr[CChar], mode: CInt) -> CInt {
+  if unsafe { chmod(path, mode.to_u16()) } < 0i32 { return sys_neg_errno() }
+  0i32
+}
+
+pub fn sys_fchmod(fd: CInt, mode: CInt) -> CInt {
+  if unsafe { fchmod(fd, mode.to_u16()) } < 0i32 { return sys_neg_errno() }
+  0i32
+}
+
+pub fn sys_link(p1: Ptr[CChar], p2: Ptr[CChar]) -> CInt {
+  if unsafe { link(p1, p2) } < 0i32 { return sys_neg_errno() }
+  0i32
+}
+
+pub fn sys_symlink(p1: Ptr[CChar], p2: Ptr[CChar]) -> CInt {
+  if unsafe { symlink(p1, p2) } < 0i32 { return sys_neg_errno() }
+  0i32
+}
+
+pub fn sys_readlink(path: Ptr[CChar], buf: Ptr[mut CChar], cap: CSize) -> CSSize {
+  let n = unsafe { readlink(path, buf, cap) }
+  if n < 0i64 { return sys_neg_errno().to_i64() }
+  n
+}
+
+pub fn sys_realpath(path: Ptr[CChar], resolved: Ptr[mut CChar]) -> CInt {
+  match unsafe { tesser_uv_realpath(path, resolved) } {
+    Some(_) => 0i32,
+    None => sys_neg_errno(),
+  }
+}
+
+pub fn sys_getcwd(buf: Ptr[mut CChar], cap: CSize) -> CInt {
+  match unsafe { getcwd(buf, cap) } {
+    Some(_) => 0i32,
+    None => sys_neg_errno(),
+  }
+}
+
+pub fn sys_chdir(path: Ptr[CChar]) -> CInt {
+  if unsafe { chdir(path) } < 0i32 { return sys_neg_errno() }
+  0i32
+}
+
+pub fn sys_getenv(name: Ptr[CChar]) -> Option[Ptr[CChar]] = unsafe { getenv(name) }
+pub fn sys_isatty(fd: CInt) -> CInt = unsafe { isatty(fd) }
+
+pub fn sys_tty_winsize(fd: CInt) -> (CInt, CInt, CInt) {
+  let ws: mut [WinSize; 1] = [WinSize { ws_row: 0u16, ws_col: 0u16, ws_xpixel: 0u16, ws_ypixel: 0u16 }]
+  if unsafe { ioctl(fd, 0x4008_7468u64, ws.as_mut_ptr()) } < 0i32 {
+    return (sys_neg_errno(), 0i32, 0i32)
+  }
+  (0i32, ws[0].ws_col.to_i32(), ws[0].ws_row.to_i32())
+}
+
+pub fn sys_getpid() -> CInt = unsafe { getpid() }
+pub fn sys_getppid() -> CInt = unsafe { getppid() }
+
+pub fn sys_kill(pid: CInt, sig: CInt) -> CInt {
+  if unsafe { kill(pid, sig) } < 0i32 { return sys_neg_errno() }
+  0i32
+}
+
+/// Non-blocking `waitpid(pid, &status, WNOHANG)`; returns `(reaped_pid, raw_status)`.
+pub fn sys_waitpid_nohang(pid: CInt) -> (CInt, CInt) {
+  let st: mut [CInt; 1] = [0i32]
+  let r = unsafe { waitpid(pid, st.as_mut_ptr(), 1i32) }
+  (r, st[0])
+}
+
+pub fn sys_getaddrinfo(
+  node: Option[Ptr[CChar]],
+  service: Option[Ptr[CChar]],
+  hints: Option[Ptr[CVoid]],
+  res: Ptr[mut U64],
+) -> CInt = unsafe { getaddrinfo(node, service, hints, res) }
+
+pub fn sys_freeaddrinfo(ai: Ptr[mut CVoid]) { unsafe { freeaddrinfo(ai) } }
+
+pub fn sys_getnameinfo(
+  sa: Ptr[CVoid],
+  salen: U32,
+  host: Option[Ptr[mut CChar]],
+  hostlen: U32,
+  serv: Option[Ptr[mut CChar]],
+  servlen: U32,
+  flags: CInt,
+) -> CInt = unsafe { getnameinfo(sa, salen, host, hostlen, serv, servlen, flags) }
+
+pub fn sys_environ() -> Option[Ptr[CVoid]] {
+  let ep = unsafe { _NSGetEnviron() }
+  let addr = unsafe { ep.read() }
+  match unsafe { Ptr.from_addr@[CVoid](addr) } {
+    Some(p) => Some(p.as_const()),
+    None => None,
+  }
+}
+
+pub fn sys_spawn_fa_init(fa: Ptr[mut U64]) -> CInt = 0i32 - unsafe { posix_spawn_file_actions_init(fa) }
+pub fn sys_spawn_fa_destroy(fa: Ptr[mut U64]) { let _ = unsafe { posix_spawn_file_actions_destroy(fa) } }
+pub fn sys_spawn_fa_dup2(fa: Ptr[mut U64], fd: CInt, newfd: CInt) -> CInt =
+  0i32 - unsafe { posix_spawn_file_actions_adddup2(fa, fd, newfd) }
+pub fn sys_spawn_fa_close(fa: Ptr[mut U64], fd: CInt) -> CInt =
+  0i32 - unsafe { posix_spawn_file_actions_addclose(fa, fd) }
+pub fn sys_spawn_fa_open_devnull(fa: Ptr[mut U64], fd: CInt, oflag: CInt) -> CInt =
+  0i32 - unsafe { posix_spawn_file_actions_addopen(fa, fd, c"/dev/null", oflag, 0u16) }
+pub fn sys_spawn_fa_chdir(fa: Ptr[mut U64], path: Ptr[CChar]) -> CInt =
+  0i32 - unsafe { posix_spawn_file_actions_addchdir_np(fa, path) }
+
+pub fn sys_posix_spawnp(
+  pid_out: Ptr[mut CInt],
+  file: Ptr[CChar],
+  fa: Option[Ptr[U64]],
+  argv: Ptr[CVoid],
+  envp: Option[Ptr[CVoid]],
+) -> CInt {
+  let r = unsafe { posix_spawnp(pid_out, file, fa, None, argv, envp) }
+  if r == 0i32 { 0i32 } else { 0i32 - r }
+}
