@@ -1,0 +1,7 @@
+[package]
+name = "tesser-uv"
+version = "0.1.0"
+default_target = "llvm"
+allow_effects = []
+allow_unsafe = false
+allow_extern = []

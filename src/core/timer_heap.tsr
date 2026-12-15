@@ -1,0 +1,137 @@
+/// Pure safe indexed binary min-heap for libuv timers.
+/// Supports O(log n) insert, O(log n) arbitrary-slot remove via a dense `Vec[I32]` back-index,
+/// hole-sifting to halve element writes, and O(1) peek with exact `(timeout, start_id)` order.
+/// Zero `unsafe`, zero `extern`, empty effect row `{}`.
+mod uv.core.timer_heap
+
+use uv.core.types.{TimerNode, timer_node_less}
+
+fn set_heap_pos(heap_pos: mut Vec[I32], slot_idx: I32, pos: Int) {
+  let idx = slot_idx.to_int()
+  if idx >= 0 and idx < heap_pos.len {
+    heap_pos[idx] = pos.to_i32()
+  }
+}
+
+fn sift_up(heap: mut Vec[TimerNode], heap_pos: mut Vec[I32], start_pos: Int) {
+  let n = heap.len
+  if start_pos <= 0 or start_pos >= n { return }
+  let item = heap[start_pos]
+  let mut pos = start_pos
+  while pos > 0 and pos < n {
+    let parent = (pos - 1) / 2
+    let pnode = heap[parent]
+    if timer_node_less(item, pnode) {
+      heap[pos] = pnode
+      set_heap_pos(heap_pos, pnode.slot_idx, pos)
+      pos = parent
+    } else {
+      break
+    }
+  }
+  if pos >= 0 and pos < n {
+    heap[pos] = item
+    set_heap_pos(heap_pos, item.slot_idx, pos)
+  }
+}
+
+fn sift_down(heap: mut Vec[TimerNode], heap_pos: mut Vec[I32], start_pos: Int) {
+  let n = heap.len
+  if start_pos < 0 or start_pos >= n { return }
+  let item = heap[start_pos]
+  let mut pos = start_pos
+  while pos >= 0 and pos < n {
+    let left = pos * 2 + 1
+    if left < 0 or left >= n { break }
+    let right = left + 1
+    let mut best = left
+    if right < n and timer_node_less(heap[right], heap[left]) {
+      best = right
+    }
+    let child = heap[best]
+    if timer_node_less(child, item) {
+      heap[pos] = child
+      set_heap_pos(heap_pos, child.slot_idx, pos)
+      pos = best
+    } else {
+      break
+    }
+  }
+  if pos >= 0 and pos < n {
+    heap[pos] = item
+    set_heap_pos(heap_pos, item.slot_idx, pos)
+  }
+}
+
+/// Inserts `node` into `heap` and records its position in `heap_pos[node.slot_idx]`.
+pub fn heap_insert(heap: mut Vec[TimerNode], heap_pos: mut Vec[I32], node: TimerNode) {
+  let pos = heap.len
+  heap.push(node)
+  set_heap_pos(heap_pos, node.slot_idx, pos)
+  if pos > 0 {
+    sift_up(heap, heap_pos, pos)
+  }
+}
+
+/// Removes the element at `pos` from `heap` in O(log n), clearing its `heap_pos` to `-1`.
+pub fn heap_remove_at(heap: mut Vec[TimerNode], heap_pos: mut Vec[I32], pos: Int) {
+  let n = heap.len
+  if pos < 0 or pos >= n { return }
+  let removed = heap[pos]
+  set_heap_pos(heap_pos, removed.slot_idx, -1)
+  let last_opt = heap.pop()
+  if pos == n - 1 { return }
+  let Some(last) = last_opt else { return }
+  let new_n = heap.len
+  if pos >= new_n { return }
+  heap[pos] = last
+  set_heap_pos(heap_pos, last.slot_idx, pos)
+  if pos > 0 and timer_node_less(last, heap[(pos - 1) / 2]) {
+    sift_up(heap, heap_pos, pos)
+  } else {
+    sift_down(heap, heap_pos, pos)
+  }
+}
+
+/// Pops and returns the earliest timer node, or `None` if `heap` is empty.
+pub fn heap_pop_min(heap: mut Vec[TimerNode], heap_pos: mut Vec[I32]) -> Option[TimerNode] {
+  if heap.len == 0 { return None }
+  let top = heap[0]
+  heap_remove_at(heap, heap_pos, 0)
+  Some(top)
+}
+
+/// Returns the earliest timer node without removing it.
+pub fn heap_peek_min(heap: rd Vec[TimerNode]) -> Option[TimerNode] {
+  if heap.len == 0 { None } else { Some(heap[0]) }
+}
+
+test "timer_heap maintains min-heap order across inserts, ties, and mid-heap removals" {
+  let heap_pos: mut Vec[I32] = Vec.filled(16, -1i32)
+  let heap: mut Vec[TimerNode] = Vec.new()
+  // Insert out-of-order timeouts with ties
+  heap_insert(heap, heap_pos, TimerNode { timeout: 500u64, start_id: 1u64, slot_idx: 0i32, slot_gen: 1i32 })
+  heap_insert(heap, heap_pos, TimerNode { timeout: 100u64, start_id: 3u64, slot_idx: 1i32, slot_gen: 1i32 })
+  heap_insert(heap, heap_pos, TimerNode { timeout: 100u64, start_id: 2u64, slot_idx: 2i32, slot_gen: 1i32 })
+  heap_insert(heap, heap_pos, TimerNode { timeout: 300u64, start_id: 4u64, slot_idx: 3i32, slot_gen: 1i32 })
+  heap_insert(heap, heap_pos, TimerNode { timeout: 50u64, start_id: 5u64, slot_idx: 4i32, slot_gen: 1i32 })
+  heap_insert(heap, heap_pos, TimerNode { timeout: 200u64, start_id: 6u64, slot_idx: 5i32, slot_gen: 1i32 })
+
+  // Remove middle element (slot 3, timeout=300) by its tracked heap_pos
+  let p3 = heap_pos[3].to_int()
+  assert p3 >= 0
+  heap_remove_at(heap, heap_pos, p3)
+  assert heap_pos[3] == -1i32
+  assert heap.len == 5
+
+  // Pop all remaining and verify exact (timeout, start_id) order: 4 (50), 2 (100/2), 1 (100/3), 5 (200), 0 (500)
+  let expected = [4, 2, 1, 5, 0]
+  let mut ei = 0
+  while ei < expected.len {
+    let Some(node) = heap_pop_min(heap, heap_pos) else { assert false; return }
+    assert node.slot_idx.to_int() == expected[ei]
+    assert heap_pos[node.slot_idx.to_int()] == -1i32
+    ei += 1
+  }
+  assert heap.len == 0
+}

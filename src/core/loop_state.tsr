@@ -1,0 +1,705 @@
+/// Pure safe libuv event-loop state machine.
+/// Owns generational handle slabs (64-byte cache-line slots + dense `Vec[I32]` heap back-index),
+/// active handle/request refcounting, timer min-heap, idle/prepare/check/async/closing queues,
+/// and exact `uv_run` phase semantics.
+/// Zero `unsafe`, zero `extern`, empty effect row `{}`.
+mod uv.core.loop_state
+
+use uv.core.types.{
+  DispatchItem,
+  FLAG_ACTIVE,
+  FLAG_ALIVE,
+  FLAG_CLOSED,
+  FLAG_CLOSING,
+  FLAG_INTERNAL,
+  FLAG_PUBLIC_MASK,
+  FLAG_REF,
+  FLAG_STARTED,
+  FLAG_TIMER_READY,
+  HandleId,
+  HandleSlot,
+  TimerNode,
+  UV_ASYNC,
+  UV_CHECK,
+  UV_EBUSY,
+  UV_EINVAL,
+  UV_IDLE,
+  UV_OK,
+  UV_PREPARE,
+  UV_RUN_NOWAIT,
+  UV_TIMER,
+  empty_slot,
+  has_flag,
+  saturating_add_u64,
+}
+use uv.core.io_state.{IoTable, io_has_done, io_table_new}
+use uv.core.timer_heap.{heap_insert, heap_peek_min, heap_pop_min, heap_remove_at}
+
+pub type LoopCore = {
+  pub time: U64,
+  pub stop_flag: Int,
+  pub active_handles: Int,
+  pub active_reqs: Int,
+  pub live_handles: Int,
+  pub timer_counter: U64,
+  pub slots: Vec[HandleSlot],
+  pub heap_pos: Vec[I32],
+  pub slot_aux: Vec[I32],
+  pub free_slots: Vec[Int],
+  pub timer_heap: Vec[TimerNode],
+  pub idle_list: Vec[HandleId],
+  pub prepare_list: Vec[HandleId],
+  pub check_list: Vec[HandleId],
+  pub async_list: Vec[HandleId],
+  pub closing_queue: Vec[HandleId],
+  pub closing_head: Int,
+  pub io: IoTable,
+}
+
+/// Creates a fresh initialized `LoopCore` with initial monotonic timestamp `now_ms`.
+pub fn loop_core_new(now_ms: U64) -> iso LoopCore = LoopCore {
+  time: now_ms,
+  stop_flag: 0,
+  active_handles: 0,
+  active_reqs: 0,
+  live_handles: 0,
+  timer_counter: 0u64,
+  slots: [],
+  heap_pos: [],
+  slot_aux: [],
+  free_slots: [],
+  timer_heap: [],
+  idle_list: [],
+  prepare_list: [],
+  check_list: [],
+  async_list: [],
+  closing_queue: [],
+  closing_head: 0,
+  io: io_table_new(),
+}
+
+fn slot_matches(s: rd HandleSlot, gen: Int) -> Bool =
+  has_flag(s.flags, FLAG_ALIVE) and s.gen.to_int() == gen
+
+fn remove_id_from_list(list: mut Vec[HandleId], target: HandleId) {
+  let mut i = 0
+  while i < list.len {
+    if list[i].idx == target.idx and list[i].gen == target.gen {
+      let _ = list.remove(i)
+      return
+    }
+    i += 1
+  }
+}
+
+fn list_contains_id(list: rd Vec[HandleId], target: HandleId) -> Bool {
+  let mut i = 0
+  while i < list.len {
+    if list[i].idx == target.idx and list[i].gen == target.gen { return true }
+    i += 1
+  }
+  false
+}
+
+/// Allocates a new handle slot in `lp`, initially referenced (`FLAG_REF`) and inactive.
+pub fn loop_init_handle(lp: mut LoopCore, kind: Int, c_handle_addr: U64) -> HandleId {
+  let idx = match lp.free_slots.pop() {
+    Some(fi) => fi,
+    None => {
+      let ni = lp.slots.len
+      lp.slots.push(empty_slot(0))
+      lp.heap_pos.push(-1i32)
+      lp.slot_aux.push(-1i32)
+      ni
+    }
+  }
+  if idx < 0 or idx >= lp.slots.len or idx >= lp.heap_pos.len or idx >= lp.slot_aux.len {
+    return HandleId { idx: -1, gen: 0 }
+  }
+  let next_gen = lp.slots[idx].gen.wrapping_add(1i32)
+  lp.slots[idx] = HandleSlot {
+    c_handle_addr: c_handle_addr,
+    cb_addr: 0u64,
+    close_cb_addr: 0u64,
+    timeout: 0u64,
+    repeat: 0u64,
+    start_id: 0u64,
+    gen: next_gen,
+    kind: kind.to_i32(),
+    flags: FLAG_REF | FLAG_ALIVE,
+    _pad: 0u32,
+  }
+  lp.heap_pos[idx] = -1i32
+  lp.slot_aux[idx] = -1i32
+  lp.live_handles = lp.live_handles.wrapping_add(1)
+  HandleId { idx: idx, gen: next_gen.to_int() }
+}
+
+/// Marks handle active and increments `active_handles` when referenced and not internal.
+pub fn handle_start_active(lp: mut LoopCore, id: HandleId) {
+  let idx = id.idx
+  if idx < 0 or idx >= lp.slots.len { return }
+  let s = lp.slots[idx]
+  if not slot_matches(s, id.gen) { return }
+  if has_flag(s.flags, FLAG_ACTIVE) { return }
+  let new_flags = s.flags | FLAG_ACTIVE
+  lp.slots[idx] = HandleSlot { ..s, flags: new_flags }
+  if has_flag(new_flags, FLAG_REF) and not has_flag(new_flags, FLAG_INTERNAL) {
+    lp.active_handles = lp.active_handles.wrapping_add(1)
+  }
+}
+
+/// Marks handle inactive and decrements `active_handles` when referenced and not internal.
+pub fn handle_stop_active(lp: mut LoopCore, id: HandleId) {
+  let idx = id.idx
+  if idx < 0 or idx >= lp.slots.len { return }
+  let s = lp.slots[idx]
+  if not slot_matches(s, id.gen) { return }
+  if not has_flag(s.flags, FLAG_ACTIVE) { return }
+  let new_flags = s.flags & (0xFFFF_FFFFu32 ^ FLAG_ACTIVE)
+  lp.slots[idx] = HandleSlot { ..s, flags: new_flags }
+  if has_flag(new_flags, FLAG_REF) and not has_flag(new_flags, FLAG_INTERNAL) {
+    if lp.active_handles > 0 { lp.active_handles -= 1 }
+  }
+}
+
+pub fn handle_ref(lp: mut LoopCore, id: HandleId) {
+  let idx = id.idx
+  if idx < 0 or idx >= lp.slots.len { return }
+  let s = lp.slots[idx]
+  if not slot_matches(s, id.gen) { return }
+  if has_flag(s.flags, FLAG_REF) { return }
+  let new_flags = s.flags | FLAG_REF
+  lp.slots[idx] = HandleSlot { ..s, flags: new_flags }
+  if has_flag(new_flags, FLAG_ACTIVE) and not has_flag(new_flags, FLAG_CLOSING) and not has_flag(new_flags, FLAG_INTERNAL) {
+    lp.active_handles = lp.active_handles.wrapping_add(1)
+  }
+}
+
+pub fn handle_unref(lp: mut LoopCore, id: HandleId) {
+  let idx = id.idx
+  if idx < 0 or idx >= lp.slots.len { return }
+  let s = lp.slots[idx]
+  if not slot_matches(s, id.gen) { return }
+  if not has_flag(s.flags, FLAG_REF) { return }
+  let new_flags = s.flags & (0xFFFF_FFFFu32 ^ FLAG_REF)
+  lp.slots[idx] = HandleSlot { ..s, flags: new_flags }
+  if has_flag(new_flags, FLAG_ACTIVE) and not has_flag(new_flags, FLAG_CLOSING) and not has_flag(new_flags, FLAG_INTERNAL) {
+    if lp.active_handles > 0 { lp.active_handles -= 1 }
+  }
+}
+
+pub fn handle_has_ref(lp: rd LoopCore, id: HandleId) -> Bool {
+  let idx = id.idx
+  if idx < 0 or idx >= lp.slots.len { return false }
+  let s = lp.slots[idx]
+  slot_matches(s, id.gen) and has_flag(s.flags, FLAG_REF)
+}
+
+pub fn handle_is_active(lp: rd LoopCore, id: HandleId) -> Bool {
+  let idx = id.idx
+  if idx < 0 or idx >= lp.slots.len { return false }
+  let s = lp.slots[idx]
+  slot_matches(s, id.gen) and has_flag(s.flags, FLAG_ACTIVE) and not has_flag(s.flags, FLAG_CLOSING)
+}
+
+pub fn handle_is_closing(lp: rd LoopCore, id: HandleId) -> Bool {
+  let idx = id.idx
+  if idx < 0 or idx >= lp.slots.len { return true }
+  let s = lp.slots[idx]
+  if not slot_matches(s, id.gen) { return true }
+  has_flag(s.flags, FLAG_CLOSING) or has_flag(s.flags, FLAG_CLOSED)
+}
+
+pub fn handle_set_aux(lp: mut LoopCore, id: HandleId, aux: I32) {
+  let idx = id.idx
+  if idx < 0 or idx >= lp.slots.len or idx >= lp.slot_aux.len { return }
+  if not slot_matches(lp.slots[idx], id.gen) { return }
+  lp.slot_aux[idx] = aux
+}
+
+pub fn handle_get_aux(lp: rd LoopCore, id: HandleId) -> I32 {
+  let idx = id.idx
+  if idx < 0 or idx >= lp.slots.len or idx >= lp.slot_aux.len { return -1i32 }
+  if not slot_matches(lp.slots[idx], id.gen) { return -1i32 }
+  lp.slot_aux[idx]
+}
+
+pub fn handle_flags(lp: rd LoopCore, id: HandleId) -> U32 {
+  let idx = id.idx
+  if idx < 0 or idx >= lp.slots.len { return FLAG_CLOSED }
+  let s = lp.slots[idx]
+  if not slot_matches(s, id.gen) { return FLAG_CLOSED }
+  s.flags & FLAG_PUBLIC_MASK
+}
+
+// --- Timer operations ---
+
+pub fn timer_stop(lp: mut LoopCore, id: HandleId) -> Int {
+  let idx = id.idx
+  if idx < 0 or idx >= lp.slots.len or idx >= lp.heap_pos.len { return UV_OK }
+  let s = lp.slots[idx]
+  if not slot_matches(s, id.gen) { return UV_OK }
+  if has_flag(s.flags, FLAG_TIMER_READY) {
+    lp.slots[idx] = HandleSlot { ..s, flags: s.flags & (0xFFFF_FFFFu32 ^ FLAG_TIMER_READY) }
+  }
+  if not has_flag(s.flags, FLAG_ACTIVE) { return UV_OK }
+  let hpos = lp.heap_pos[idx].to_int()
+  if hpos >= 0 {
+    heap_remove_at(lp.timer_heap, lp.heap_pos, hpos)
+  }
+  handle_stop_active(lp, id)
+  UV_OK
+}
+
+pub fn timer_start(lp: mut LoopCore, id: HandleId, cb_addr: U64, timeout: U64, repeat: U64) -> Int {
+  if cb_addr == 0u64 { return UV_EINVAL }
+  let idx = id.idx
+  if idx < 0 or idx >= lp.slots.len or idx >= lp.heap_pos.len { return UV_EINVAL }
+  let s0 = lp.slots[idx]
+  if not slot_matches(s0, id.gen) or has_flag(s0.flags, FLAG_CLOSING) { return UV_EINVAL }
+  if has_flag(s0.flags, FLAG_ACTIVE) or has_flag(s0.flags, FLAG_TIMER_READY) {
+    let _ = timer_stop(lp, id)
+  }
+  let clump_timeout = saturating_add_u64(lp.time, timeout)
+  let sid = lp.timer_counter
+  lp.timer_counter = lp.timer_counter.wrapping_add(1u64)
+  let s = lp.slots[idx]
+  let new_flags = (s.flags & (0xFFFF_FFFFu32 ^ FLAG_TIMER_READY)) | FLAG_STARTED | FLAG_ACTIVE
+  let was_active = has_flag(s.flags, FLAG_ACTIVE)
+  lp.slots[idx] = HandleSlot {
+    ..s,
+    cb_addr: cb_addr,
+    timeout: clump_timeout,
+    repeat: repeat,
+    start_id: sid,
+    flags: new_flags,
+  }
+  heap_insert(
+    lp.timer_heap,
+    lp.heap_pos,
+    TimerNode {
+      timeout: clump_timeout,
+      start_id: sid,
+      slot_idx: idx.to_i32(),
+      slot_gen: id.gen.to_i32(),
+    },
+  )
+  if not was_active and has_flag(new_flags, FLAG_REF) and not has_flag(new_flags, FLAG_INTERNAL) {
+    lp.active_handles = lp.active_handles.wrapping_add(1)
+  }
+  UV_OK
+}
+
+pub fn timer_set_repeat(lp: mut LoopCore, id: HandleId, repeat: U64) {
+  let idx = id.idx
+  if idx < 0 or idx >= lp.slots.len { return }
+  let s = lp.slots[idx]
+  if not slot_matches(s, id.gen) { return }
+  lp.slots[idx] = HandleSlot { ..s, repeat: repeat }
+}
+
+pub fn timer_get_repeat(lp: rd LoopCore, id: HandleId) -> U64 {
+  let idx = id.idx
+  if idx < 0 or idx >= lp.slots.len { return 0u64 }
+  let s = lp.slots[idx]
+  if not slot_matches(s, id.gen) { return 0u64 }
+  s.repeat
+}
+
+pub fn timer_get_due_in(lp: rd LoopCore, id: HandleId) -> U64 {
+  let idx = id.idx
+  if idx < 0 or idx >= lp.slots.len { return 0u64 }
+  let s = lp.slots[idx]
+  if not slot_matches(s, id.gen) or not has_flag(s.flags, FLAG_ACTIVE) { return 0u64 }
+  if lp.time >= s.timeout { 0u64 } else { s.timeout - lp.time }
+}
+
+pub fn timer_again(lp: mut LoopCore, id: HandleId) -> Int {
+  let idx = id.idx
+  if idx < 0 or idx >= lp.slots.len { return UV_EINVAL }
+  let s = lp.slots[idx]
+  if not slot_matches(s, id.gen) { return UV_EINVAL }
+  if not has_flag(s.flags, FLAG_STARTED) or s.cb_addr == 0u64 { return UV_EINVAL }
+  if s.repeat != 0u64 {
+    let _ = timer_stop(lp, id)
+    return timer_start(lp, id, s.cb_addr, s.repeat, s.repeat)
+  }
+  UV_OK
+}
+
+/// Drains all currently-due timers (`timeout <= lp.time`) from the heap into a ready queue
+/// (matching libuv v1.50.0 `uv__run_timers` two-phase drain so zero-timeout re-arms run on the next tick).
+pub fn drain_due_timers(lp: mut LoopCore) -> Vec[DispatchItem] {
+  let out: mut Vec[DispatchItem] = []
+  while lp.timer_heap.len > 0 {
+    let Some(top) = heap_peek_min(lp.timer_heap) else { break }
+    if top.timeout > lp.time { break }
+    let Some(node) = heap_pop_min(lp.timer_heap, lp.heap_pos) else { break }
+    let idx = node.slot_idx.to_int()
+    let gen = node.slot_gen.to_int()
+    if idx < 0 or idx >= lp.slots.len { continue }
+    let s = lp.slots[idx]
+    if not slot_matches(s, gen) { continue }
+    if has_flag(s.flags, FLAG_CLOSING) or not has_flag(s.flags, FLAG_ACTIVE) { continue }
+    let new_flags = (s.flags & (0xFFFF_FFFFu32 ^ FLAG_ACTIVE)) | FLAG_TIMER_READY
+    lp.slots[idx] = HandleSlot { ..s, flags: new_flags }
+    if has_flag(new_flags, FLAG_REF) and not has_flag(new_flags, FLAG_INTERNAL) {
+      if lp.active_handles > 0 { lp.active_handles -= 1 }
+    }
+    out.push(DispatchItem {
+      slot_idx: idx,
+      slot_gen: gen,
+      kind: UV_TIMER,
+      c_handle_addr: s.c_handle_addr,
+      cb_addr: s.cb_addr,
+    })
+  }
+  out
+}
+
+/// Claims a drained ready timer right before firing its callback: checks that it was not stopped,
+/// restarted, or closed by an earlier callback, clears `FLAG_TIMER_READY`, and re-arms if `repeat != 0`.
+pub fn claim_ready_timer(lp: mut LoopCore, item: rd DispatchItem) -> Bool {
+  let idx = item.slot_idx
+  if idx < 0 or idx >= lp.slots.len { return false }
+  let s = lp.slots[idx]
+  if not slot_matches(s, item.slot_gen) { return false }
+  if not has_flag(s.flags, FLAG_TIMER_READY) or has_flag(s.flags, FLAG_CLOSING) { return false }
+  lp.slots[idx] = HandleSlot { ..s, flags: s.flags & (0xFFFF_FFFFu32 ^ FLAG_TIMER_READY) }
+  if s.repeat != 0u64 {
+    let id = HandleId { idx: idx, gen: item.slot_gen }
+    let _ = timer_start(lp, id, s.cb_addr, s.repeat, s.repeat)
+  }
+  true
+}
+
+/// Pops the next due timer (`timeout <= lp.time`), stops it, re-arms it if `repeat != 0`, and returns it.
+pub fn pop_next_due_timer(lp: mut LoopCore) -> Option[DispatchItem] {
+  while lp.timer_heap.len > 0 {
+    let Some(top) = heap_peek_min(lp.timer_heap) else { return None }
+    if top.timeout > lp.time { return None }
+    let Some(node) = heap_pop_min(lp.timer_heap, lp.heap_pos) else { return None }
+    let idx = node.slot_idx.to_int()
+    let gen = node.slot_gen.to_int()
+    if idx < 0 or idx >= lp.slots.len { continue }
+    let s = lp.slots[idx]
+    if not slot_matches(s, gen) { continue }
+    if has_flag(s.flags, FLAG_CLOSING) or not has_flag(s.flags, FLAG_ACTIVE) { continue }
+    let id = HandleId { idx: idx, gen: gen }
+    let c_addr = s.c_handle_addr
+    let cb = s.cb_addr
+    let rep = s.repeat
+    handle_stop_active(lp, id)
+    if rep != 0u64 {
+      let _ = timer_start(lp, id, cb, rep, rep)
+    }
+    return Some(DispatchItem {
+      slot_idx: idx,
+      slot_gen: gen,
+      kind: UV_TIMER,
+      c_handle_addr: c_addr,
+      cb_addr: cb,
+    })
+  }
+  None
+}
+
+// --- Idle / Prepare / Check operations ---
+
+pub fn hook_start(lp: mut LoopCore, id: HandleId, kind: Int, cb_addr: U64) -> Int {
+  if cb_addr == 0u64 { return UV_EINVAL }
+  let idx = id.idx
+  if idx < 0 or idx >= lp.slots.len { return UV_EINVAL }
+  let s = lp.slots[idx]
+  if not slot_matches(s, id.gen) { return UV_EINVAL }
+  if s.kind.to_int() != kind or has_flag(s.flags, FLAG_CLOSING) { return UV_EINVAL }
+  if has_flag(s.flags, FLAG_ACTIVE) { return UV_OK }
+  lp.slots[idx] = HandleSlot { ..s, cb_addr: cb_addr }
+  if kind == UV_IDLE {
+    if not list_contains_id(lp.idle_list, id) { lp.idle_list.push(id) }
+  } else if kind == UV_PREPARE {
+    if not list_contains_id(lp.prepare_list, id) { lp.prepare_list.push(id) }
+  } else if kind == UV_CHECK {
+    if not list_contains_id(lp.check_list, id) { lp.check_list.push(id) }
+  }
+  handle_start_active(lp, id)
+  UV_OK
+}
+
+pub fn hook_stop(lp: mut LoopCore, id: HandleId, kind: Int) -> Int {
+  let idx = id.idx
+  if idx < 0 or idx >= lp.slots.len { return UV_OK }
+  let s = lp.slots[idx]
+  if not slot_matches(s, id.gen) { return UV_OK }
+  if not has_flag(s.flags, FLAG_ACTIVE) { return UV_OK }
+  if kind == UV_IDLE {
+    remove_id_from_list(lp.idle_list, id)
+  } else if kind == UV_PREPARE {
+    remove_id_from_list(lp.prepare_list, id)
+  } else if kind == UV_CHECK {
+    remove_id_from_list(lp.check_list, id)
+  }
+  handle_stop_active(lp, id)
+  UV_OK
+}
+
+fn snapshot_active_list(lp: rd LoopCore, list: rd Vec[HandleId]) -> Vec[DispatchItem] {
+  let out: mut Vec[DispatchItem] = Vec.with_capacity(list.len)
+  let mut i = 0
+  while i < list.len {
+    let id = list[i]
+    let idx = id.idx
+    if idx >= 0 and idx < lp.slots.len {
+      let s = lp.slots[idx]
+      if slot_matches(s, id.gen) and has_flag(s.flags, FLAG_ACTIVE) and not has_flag(s.flags, FLAG_CLOSING) and s.cb_addr != 0u64 {
+        out.push(DispatchItem {
+          slot_idx: idx,
+          slot_gen: id.gen,
+          kind: s.kind.to_int(),
+          c_handle_addr: s.c_handle_addr,
+          cb_addr: s.cb_addr,
+        })
+      }
+    }
+    i += 1
+  }
+  out
+}
+
+pub fn snapshot_idle(lp: rd LoopCore) -> Vec[DispatchItem] = snapshot_active_list(lp, lp.idle_list)
+pub fn snapshot_prepare(lp: rd LoopCore) -> Vec[DispatchItem] = snapshot_active_list(lp, lp.prepare_list)
+pub fn snapshot_check(lp: rd LoopCore) -> Vec[DispatchItem] = snapshot_active_list(lp, lp.check_list)
+
+/// Re-validates that a snapshotted handle is still active & unclosed right before firing its callback.
+pub fn dispatch_still_active(lp: rd LoopCore, item: rd DispatchItem) -> Bool {
+  let id = HandleId { idx: item.slot_idx, gen: item.slot_gen }
+  handle_is_active(lp, id)
+}
+
+// --- Async handles ---
+
+/// Initializes an async handle (always active & ref'd immediately upon `uv_async_init`, matching libuv).
+pub fn async_init(lp: mut LoopCore, c_handle_addr: U64, cb_addr: U64) -> HandleId {
+  let id = loop_init_handle(lp, UV_ASYNC, c_handle_addr)
+  let idx = id.idx
+  if idx >= 0 and idx < lp.slots.len {
+    lp.slots[idx] = HandleSlot { ..lp.slots[idx], cb_addr: cb_addr }
+  }
+  lp.async_list.push(id)
+  handle_start_active(lp, id)
+  id
+}
+
+/// Zero-allocation fast path to read the `i`-th async handle slot without allocating a `Vec`.
+pub fn async_dispatch_at(lp: rd LoopCore, pos: Int) -> Option[DispatchItem] {
+  if pos < 0 or pos >= lp.async_list.len { return None }
+  let id = lp.async_list[pos]
+  let idx = id.idx
+  if idx < 0 or idx >= lp.slots.len { return None }
+  let s = lp.slots[idx]
+  if not slot_matches(s, id.gen) or has_flag(s.flags, FLAG_CLOSING) { return None }
+  Some(DispatchItem {
+    slot_idx: idx,
+    slot_gen: id.gen,
+    kind: UV_ASYNC,
+    c_handle_addr: s.c_handle_addr,
+    cb_addr: s.cb_addr,
+  })
+}
+
+pub fn snapshot_async_handles(lp: rd LoopCore) -> Vec[DispatchItem] {
+  let out: mut Vec[DispatchItem] = Vec.with_capacity(lp.async_list.len)
+  let mut i = 0
+  while i < lp.async_list.len {
+    let id = lp.async_list[i]
+    let idx = id.idx
+    if idx >= 0 and idx < lp.slots.len {
+      let s = lp.slots[idx]
+      if slot_matches(s, id.gen) and not has_flag(s.flags, FLAG_CLOSING) {
+        out.push(DispatchItem {
+          slot_idx: idx,
+          slot_gen: id.gen,
+          kind: UV_ASYNC,
+          c_handle_addr: s.c_handle_addr,
+          cb_addr: s.cb_addr,
+        })
+      }
+    }
+    i += 1
+  }
+  out
+}
+
+// --- Closing & Walking ---
+
+/// Begins asynchronous closing of handle `id`, stopping it immediately and queueing `close_cb`.
+pub fn handle_close(lp: mut LoopCore, id: HandleId, close_cb_addr: U64) {
+  let idx = id.idx
+  if idx < 0 or idx >= lp.slots.len { return }
+  let s = lp.slots[idx]
+  if not slot_matches(s, id.gen) { return }
+  if has_flag(s.flags, FLAG_CLOSING) or has_flag(s.flags, FLAG_CLOSED) { return }
+  let k = s.kind.to_int()
+  if k == UV_TIMER {
+    let _ = timer_stop(lp, id)
+  } else if k == UV_IDLE or k == UV_PREPARE or k == UV_CHECK {
+    let _ = hook_stop(lp, id, k)
+  } else if k == UV_ASYNC {
+    remove_id_from_list(lp.async_list, id)
+    handle_stop_active(lp, id)
+  } else {
+    handle_stop_active(lp, id)
+  }
+  let s2 = lp.slots[idx]
+  lp.slots[idx] = HandleSlot {
+    ..s2,
+    flags: s2.flags | FLAG_CLOSING,
+    close_cb_addr: close_cb_addr,
+  }
+  lp.closing_queue.push(id)
+}
+
+/// Pops the next closing handle in O(1) amortized FIFO order, marks it closed, decrements
+/// `live_handles`, recycles its slot, and returns its close callback dispatch item.
+pub fn pop_next_closing(lp: mut LoopCore) -> Option[DispatchItem] {
+  while lp.closing_head < lp.closing_queue.len {
+    let head = lp.closing_head
+    if head < 0 or head >= lp.closing_queue.len { return None }
+    let id = lp.closing_queue[head]
+    lp.closing_head = head + 1
+    if lp.closing_head >= lp.closing_queue.len {
+      lp.closing_queue.clear()
+      lp.closing_head = 0
+    }
+    let idx = id.idx
+    if idx < 0 or idx >= lp.slots.len { continue }
+    let s = lp.slots[idx]
+    if not slot_matches(s, id.gen) { continue }
+    let item = DispatchItem {
+      slot_idx: idx,
+      slot_gen: id.gen,
+      kind: s.kind.to_int(),
+      c_handle_addr: s.c_handle_addr,
+      cb_addr: s.close_cb_addr,
+    }
+    let keep_gen = s.gen
+    lp.slots[idx] = HandleSlot { ..empty_slot(keep_gen.to_int()), flags: FLAG_CLOSED }
+    if idx < lp.heap_pos.len {
+      lp.heap_pos[idx] = -1i32
+    }
+    if idx < lp.slot_aux.len {
+      lp.slot_aux[idx] = -1i32
+    }
+    lp.free_slots.push(idx)
+    if lp.live_handles > 0 { lp.live_handles -= 1 }
+    return Some(item)
+  }
+  None
+}
+
+/// Snapshots all currently live (non-closed) handles for `uv_walk`.
+pub fn snapshot_walk_handles(lp: rd LoopCore) -> Vec[U64] {
+  let out: mut Vec[U64] = Vec.with_capacity(lp.live_handles)
+  let mut i = 0
+  while i < lp.slots.len {
+    let s = lp.slots[i]
+    if has_flag(s.flags, FLAG_ALIVE) and not has_flag(s.flags, FLAG_CLOSED) and not has_flag(s.flags, FLAG_INTERNAL) {
+      out.push(s.c_handle_addr)
+    }
+    i += 1
+  }
+  out
+}
+
+// --- Loop lifecycle & timeout calculation ---
+
+pub fn loop_alive(lp: rd LoopCore) -> Bool =
+  lp.active_handles > 0 or lp.active_reqs > 0 or lp.closing_head < lp.closing_queue.len
+
+pub fn loop_can_close(lp: rd LoopCore) -> Int =
+  if lp.live_handles > 0 or lp.active_reqs > 0 or lp.closing_head < lp.closing_queue.len { UV_EBUSY } else { UV_OK }
+
+/// Exact `uv__backend_timeout(loop)` semantics (milliseconds, or `-1` for infinite wait).
+pub fn loop_backend_timeout(lp: rd LoopCore, mode: Int, has_pending: Bool, external_active: Bool) -> Int {
+  if mode == UV_RUN_NOWAIT { return 0 }
+  if lp.stop_flag != 0 { return 0 }
+  if lp.active_handles == 0 and lp.active_reqs == 0 and not external_active { return 0 }
+  if lp.idle_list.len > 0 { return 0 }
+  if has_pending or io_has_done(lp.io) { return 0 }
+  if lp.closing_head < lp.closing_queue.len { return 0 }
+  match heap_peek_min(lp.timer_heap) {
+    None => -1,
+    Some(top) => {
+      if top.timeout <= lp.time {
+        0
+      } else {
+        let diff = top.timeout - lp.time
+        if diff > 2_147_483_647u64 { 2_147_483_647 } else { diff.to_int() }
+      }
+    }
+  }
+}
+
+test "loop_core timer repeat, again, ref/unref, stop_flag, and closing lifecycle" {
+  let lp: mut LoopCore = loop_core_new(1000u64)
+  assert not loop_alive(lp)
+  assert loop_can_close(lp) == UV_OK
+
+  // Never-started timer rejects again() with UV_EINVAL
+  let t1 = loop_init_handle(lp, UV_TIMER, 0x1000u64)
+  assert timer_again(lp, t1) == UV_EINVAL
+  assert not loop_alive(lp)
+  assert loop_can_close(lp) == UV_EBUSY
+
+  // Start repeating timer at +50ms, repeat 50ms
+  assert timer_start(lp, t1, 0x2000u64, 50u64, 50u64) == UV_OK
+  assert loop_alive(lp)
+  assert lp.active_handles == 1
+  assert timer_get_due_in(lp, t1) == 50u64
+  assert loop_backend_timeout(lp, 0, false, false) == 50
+
+  // Advance clock to 1050ms; pop_next_due_timer re-arms for 1100ms before returning
+  lp.time = 1050u64
+  let Some(d1) = pop_next_due_timer(lp) else { assert false; return }
+  assert d1.c_handle_addr == 0x1000u64
+  assert timer_get_due_in(lp, t1) == 50u64
+  assert handle_is_active(lp, t1)
+
+  // Stop & repeat again() re-arms using repeat=50ms
+  assert timer_stop(lp, t1) == UV_OK
+  assert not handle_is_active(lp, t1)
+  assert lp.active_handles == 0
+  assert timer_again(lp, t1) == UV_OK
+  assert handle_is_active(lp, t1)
+  assert lp.active_handles == 1
+
+  // Close transitions through closing_queue -> live_handles == 0
+  handle_close(lp, t1, 0x3000u64)
+  assert handle_is_closing(lp, t1)
+  assert not handle_is_active(lp, t1)
+  assert lp.active_handles == 0
+  assert loop_alive(lp) // closing_queue still non-empty
+  let Some(dc) = pop_next_closing(lp) else { assert false; return }
+  assert dc.cb_addr == 0x3000u64
+  assert not loop_alive(lp)
+  assert loop_can_close(lp) == UV_OK
+}
+
+test "loop_core idle forces 0 backend timeout and unref excludes from active_handles" {
+  let lp: mut LoopCore = loop_core_new(500u64)
+  let h = loop_init_handle(lp, UV_IDLE, 0x4000u64)
+  assert hook_start(lp, h, UV_IDLE, 0x5000u64) == UV_OK
+  assert lp.active_handles == 1
+  assert loop_backend_timeout(lp, 0, false, false) == 0
+  handle_unref(lp, h)
+  assert lp.active_handles == 0
+  assert not handle_has_ref(lp, h)
+  assert not loop_alive(lp)
+  handle_ref(lp, h)
+  assert lp.active_handles == 1
+  assert loop_alive(lp)
+  handle_close(lp, h, 0u64)
+  let _ = pop_next_closing(lp)
+  assert loop_can_close(lp) == UV_OK
+}

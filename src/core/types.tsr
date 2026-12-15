@@ -1,0 +1,243 @@
+/// Pure safe core types, constants, and flags matching libuv v1.50.0 semantics.
+/// Zero `unsafe`, zero `extern`, empty effect row `{}`.
+mod uv.core.types
+
+// libuv version 1.50.0 (0x013200)
+pub let UV_VERSION_MAJOR: Int = 1
+pub let UV_VERSION_MINOR: Int = 50
+pub let UV_VERSION_PATCH: Int = 0
+pub let UV_VERSION_HEX: U32 = 0x013200u32
+
+// uv_run_mode
+pub let UV_RUN_DEFAULT: Int = 0
+pub let UV_RUN_ONCE: Int = 1
+pub let UV_RUN_NOWAIT: Int = 2
+
+// uv_handle_type (exact enum values from <uv.h>)
+pub let UV_UNKNOWN_HANDLE: Int = 0
+pub let UV_ASYNC: Int = 1
+pub let UV_CHECK: Int = 2
+pub let UV_FS_EVENT: Int = 3
+pub let UV_FS_POLL: Int = 4
+pub let UV_HANDLE: Int = 5
+pub let UV_IDLE: Int = 6
+pub let UV_NAMED_PIPE: Int = 7
+pub let UV_POLL: Int = 8
+pub let UV_PREPARE: Int = 9
+pub let UV_PROCESS: Int = 10
+pub let UV_STREAM: Int = 11
+pub let UV_TCP: Int = 12
+pub let UV_TIMER: Int = 13
+pub let UV_TTY: Int = 14
+pub let UV_UDP: Int = 15
+pub let UV_SIGNAL: Int = 16
+pub let UV_FILE: Int = 17
+
+// uv_req_type (exact enum values from <uv.h>)
+pub let UV_UNKNOWN_REQ: Int = 0
+pub let UV_REQ: Int = 1
+pub let UV_CONNECT: Int = 2
+pub let UV_WRITE: Int = 3
+pub let UV_SHUTDOWN: Int = 4
+pub let UV_UDP_SEND: Int = 5
+pub let UV_FS: Int = 6
+pub let UV_WORK: Int = 7
+pub let UV_GETADDRINFO: Int = 8
+pub let UV_GETNAMEINFO: Int = 9
+pub let UV_RANDOM: Int = 10
+
+// Standard libuv error codes on Darwin (negative errno where POSIX defines it)
+pub let UV_OK: Int = 0
+pub let UV_ENOENT: Int = -2
+pub let UV_ESRCH: Int = -3
+pub let UV_EINTR: Int = -4
+pub let UV_EIO: Int = -5
+pub let UV_E2BIG: Int = -7
+pub let UV_EBADF: Int = -9
+pub let UV_ENOMEM: Int = -12
+pub let UV_EACCES: Int = -13
+pub let UV_EFAULT: Int = -14
+pub let UV_EBUSY: Int = -16
+pub let UV_EEXIST: Int = -17
+pub let UV_ENOTDIR: Int = -20
+pub let UV_EISDIR: Int = -21
+pub let UV_EINVAL: Int = -22
+pub let UV_EMFILE: Int = -24
+pub let UV_ENOSPC: Int = -28
+pub let UV_EPIPE: Int = -32
+pub let UV_EAGAIN: Int = -35
+pub let UV_EINPROGRESS: Int = -36
+pub let UV_EALREADY: Int = -37
+pub let UV_ENOTSOCK: Int = -38
+pub let UV_EDESTADDRREQ: Int = -39
+pub let UV_EMSGSIZE: Int = -40
+pub let UV_EPROTONOSUPPORT: Int = -43
+pub let UV_EAFNOSUPPORT: Int = -47
+pub let UV_EADDRINUSE: Int = -48
+pub let UV_EADDRNOTAVAIL: Int = -49
+pub let UV_ECONNABORTED: Int = -53
+pub let UV_ECONNRESET: Int = -54
+pub let UV_ENOBUFS: Int = -55
+pub let UV_EISCONN: Int = -56
+pub let UV_ENOTCONN: Int = -57
+pub let UV_ETIMEDOUT: Int = -60
+pub let UV_ECONNREFUSED: Int = -61
+pub let UV_ENOSYS: Int = -78
+pub let UV_ECANCELED: Int = -89
+pub let UV_EOF: Int = -4095
+pub let UV_UNKNOWN: Int = -4094
+
+// Handle flags (compatible with libuv internal UV_HANDLE_* bit layout)
+pub let FLAG_CLOSING: U32 = 0x01u32
+pub let FLAG_CLOSED: U32 = 0x02u32
+pub let FLAG_ACTIVE: U32 = 0x04u32
+pub let FLAG_REF: U32 = 0x08u32
+pub let FLAG_INTERNAL: U32 = 0x10u32
+pub let FLAG_PUBLIC_MASK: U32 = 0x1Fu32
+// Internal slab-state bits packed into `HandleSlot.flags` to keep `HandleSlot` <= 64 bytes
+pub let FLAG_ALIVE: U32 = 0x20u32
+pub let FLAG_STARTED: U32 = 0x40u32
+pub let FLAG_TIMER_READY: U32 = 0x80u32
+
+// I/O readiness & poll event flags (match UV_READABLE/UV_WRITABLE/UV_DISCONNECT)
+pub let IO_READ: U32 = 1u32
+pub let IO_WRITE: U32 = 2u32
+pub let IO_DISCONNECT: U32 = 4u32
+pub let IO_PRIORITIZED: U32 = 8u32
+pub let IO_SIGNAL: U32 = 16u32
+pub let IO_PROC_EXIT: U32 = 32u32
+
+// uv_fs_type constants (exact enum values from <uv.h>)
+pub let UV_FS_UNKNOWN: I32 = -1i32
+pub let UV_FS_OPEN: I32 = 1i32
+pub let UV_FS_CLOSE: I32 = 2i32
+pub let UV_FS_READ: I32 = 3i32
+pub let UV_FS_WRITE: I32 = 4i32
+pub let UV_FS_STAT: I32 = 6i32
+pub let UV_FS_LSTAT: I32 = 7i32
+pub let UV_FS_FSTAT: I32 = 8i32
+pub let UV_FS_FTRUNCATE: I32 = 9i32
+pub let UV_FS_ACCESS: I32 = 12i32
+pub let UV_FS_CHMOD: I32 = 13i32
+pub let UV_FS_FCHMOD: I32 = 14i32
+pub let UV_FS_FSYNC: I32 = 15i32
+pub let UV_FS_FDATASYNC: I32 = 16i32
+pub let UV_FS_UNLINK: I32 = 17i32
+pub let UV_FS_RMDIR: I32 = 18i32
+pub let UV_FS_MKDIR: I32 = 19i32
+pub let UV_FS_RENAME: I32 = 21i32
+pub let UV_FS_LINK: I32 = 23i32
+pub let UV_FS_SYMLINK: I32 = 24i32
+pub let UV_FS_READLINK: I32 = 25i32
+pub let UV_FS_REALPATH: I32 = 28i32
+pub let UV_FS_COPYFILE: I32 = 29i32
+
+// Stream internal state bits
+pub let STREAM_READABLE: U32 = 0x01u32
+pub let STREAM_WRITABLE: U32 = 0x02u32
+pub let STREAM_LISTENING: U32 = 0x04u32
+pub let STREAM_READING: U32 = 0x08u32
+pub let STREAM_CONNECTING: U32 = 0x10u32
+pub let STREAM_SHUTTING: U32 = 0x20u32
+pub let STREAM_SHUT: U32 = 0x40u32
+pub let STREAM_GOT_EOF: U32 = 0x80u32
+pub let STREAM_TCP_NODELAY: U32 = 0x100u32
+pub let STREAM_TCP_KEEPALIVE: U32 = 0x200u32
+
+// UDP internal state bits
+pub let UDP_BOUND: U32 = 0x01u32
+pub let UDP_RECVING: U32 = 0x02u32
+pub let UDP_CONNECTED: U32 = 0x04u32
+
+// Pure kqueue change opcode emitted by IoTable
+pub let IO_CHG_ADD_READ: I32 = 1i32
+pub let IO_CHG_DEL_READ: I32 = 2i32
+pub let IO_CHG_ADD_WRITE: I32 = 3i32
+pub let IO_CHG_DEL_WRITE: I32 = 4i32
+
+// Non-zero sentinel magic numbers for FFI handle validation
+pub let MAGIC_UV_LOOP: U64 = 0x5453_5255_564C_4F50u64
+pub let MAGIC_UV_HANDLE: U64 = 0x5453_5255_5648_4E44u64
+pub let MAGIC_UV_REQ: U64 = 0x5453_5255_5652_4551u64
+
+/// Generational identifier for a handle inside `LoopCore`.
+pub type HandleId = {
+  pub idx: Int,
+  pub gen: Int,
+}
+impl Eq, Debug for HandleId
+
+/// Entry stored inside the loop's generational handle slab (64 bytes, 1 cache line).
+/// `c_handle_addr` is an opaque caller address passed back to `c_abi` on callback dispatch.
+pub type HandleSlot = {
+  pub c_handle_addr: U64,
+  pub cb_addr: U64,
+  pub close_cb_addr: U64,
+  pub timeout: U64,
+  pub repeat: U64,
+  pub start_id: U64,
+  pub gen: I32,
+  pub kind: I32,
+  pub flags: U32,
+  pub _pad: U32,
+}
+
+/// Entry stored inside the timer binary min-heap (24 bytes).
+pub type TimerNode = {
+  pub timeout: U64,
+  pub start_id: U64,
+  pub slot_idx: I32,
+  pub slot_gen: I32,
+}
+
+/// Callback dispatch record returned by `LoopCore` to `c_abi`.
+pub type DispatchItem = {
+  pub slot_idx: Int,
+  pub slot_gen: Int,
+  pub kind: Int,
+  pub c_handle_addr: U64,
+  pub cb_addr: U64,
+}
+
+pub fn empty_slot(gen: Int) -> HandleSlot = HandleSlot {
+  c_handle_addr: 0u64,
+  cb_addr: 0u64,
+  close_cb_addr: 0u64,
+  timeout: 0u64,
+  repeat: 0u64,
+  start_id: 0u64,
+  gen: gen.to_i32(),
+  kind: UV_UNKNOWN_HANDLE.to_i32(),
+  flags: 0u32,
+  _pad: 0u32,
+}
+
+pub fn is_valid_handle_kind(kind: Int) -> Bool =
+  kind >= UV_ASYNC and kind <= UV_FILE
+
+pub fn has_flag(flags: U32, bit: U32) -> Bool =
+  (flags & bit) != 0u32
+
+/// Exact libuv `timer_less_than` total order: compare `timeout`, breaking ties by `start_id`.
+pub fn timer_node_less(a: rd TimerNode, b: rd TimerNode) -> Bool {
+  if a.timeout < b.timeout { return true }
+  if a.timeout > b.timeout { return false }
+  a.start_id < b.start_id
+}
+
+/// Saturating `U64` addition for libuv timer expiry clamping (`UINT64_MAX` on overflow).
+pub fn saturating_add_u64(a: U64, b: U64) -> U64 {
+  let max_u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+  if b > max_u64 - a { max_u64 } else { a + b }
+}
+
+test "timer_node_less orders by timeout then start_id and saturating_add_u64 clamps" {
+  let t1 = TimerNode { slot_idx: 0, slot_gen: 1, timeout: 100u64, start_id: 2u64 }
+  let t2 = TimerNode { slot_idx: 1, slot_gen: 1, timeout: 100u64, start_id: 1u64 }
+  let t3 = TimerNode { slot_idx: 2, slot_gen: 1, timeout: 200u64, start_id: 0u64 }
+  assert timer_node_less(t2, t1)
+  assert not timer_node_less(t1, t2)
+  assert timer_node_less(t1, t3)
+  assert saturating_add_u64(0xFFFF_FFFF_FFFF_FFF0u64, 100u64) == 0xFFFF_FFFF_FFFF_FFFFu64
+  assert saturating_add_u64(1000u64, 50u64) == 1050u64
+}

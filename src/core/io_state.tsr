@@ -1,0 +1,692 @@
+/// Pure safe I/O watcher table, deferred kqueue changelist batching, and stream/UDP queue
+/// state machines for `tesser-uv` Phase 2 (TCP, Pipe, UDP, Poll).
+/// Zero `unsafe`, zero `extern`, empty effect row `{}`.
+mod uv.core.io_state
+
+use uv.core.types.{
+  IO_CHG_ADD_READ,
+  IO_CHG_ADD_WRITE,
+  IO_CHG_DEL_READ,
+  IO_CHG_DEL_WRITE,
+  IO_DISCONNECT,
+  IO_READ,
+  IO_WRITE,
+  STREAM_READABLE,
+  STREAM_WRITABLE,
+  UV_NAMED_PIPE,
+  UV_POLL,
+  UV_TCP,
+  UV_UDP,
+}
+
+/// Pure kqueue filter registration change emitted by `io_collect_changes`.
+pub type IoChange = {
+  pub fd: I32,
+  pub op: I32,
+}
+
+/// Active I/O watcher bound to a file descriptor (32 bytes).
+pub type IoWatcher = {
+  pub fd: I32,
+  pub slot_idx: I32,
+  pub slot_gen: I32,
+  pub kind: I32,
+  pub pevents: U32,
+  pub events: U32,
+  pub flags: U32, // bit 0 = alive, bit 1 = dirty
+  pub _pad: U32,
+}
+
+let W_ALIVE: U32 = 1u32
+let W_DIRTY: U32 = 2u32
+
+/// Single buffer slice pointer+length carried in a queued `uv_write_t` or `uv_udp_send_t`.
+pub type RawBuf = {
+  pub base: U64,
+  pub len: U64,
+}
+
+/// Pending asynchronous stream write request (`uv_write_t`) waiting for socket writability.
+pub type WriteReqState = {
+  pub req_addr: U64,
+  pub bufs: Vec[RawBuf],
+  pub buf_idx: Int,
+  pub buf_off: U64,
+  pub total_remaining: U64,
+}
+
+/// Completed request awaiting callback delivery in the loop's pending phase.
+pub type DoneReq = {
+  pub req_addr: U64,
+  pub handle_slot_idx: I32,
+  pub handle_slot_gen: I32,
+  pub req_kind: I32, // 1 = write, 2 = shutdown, 3 = connect, 4 = udp_send
+  pub status: I32,
+}
+
+/// Per-stream state (TCP or Unix domain pipe).
+pub type StreamState = {
+  pub alive: Bool,
+  pub fd: I32,
+  pub accepted_fd: I32,
+  pub flags: U32,
+  pub c_handle_addr: U64,
+  pub connect_req_addr: U64,
+  pub shutdown_req_addr: U64,
+  pub write_queue_size: U64,
+  pub write_queue: Vec[WriteReqState],
+  pub write_head: Int,
+  pub pipe_path: Vec[U8],
+  pub keepalive_delay: U32,
+}
+
+/// Pending asynchronous UDP send request (`uv_udp_send_t`).
+pub type UdpSendState = {
+  pub req_addr: U64,
+  pub bufs: Vec[RawBuf],
+  pub total_len: U64,
+  pub addr_bytes: Vec[U8], // serialized sockaddr (0 bytes if connected)
+}
+
+/// Per-UDP handle state.
+pub type UdpState = {
+  pub alive: Bool,
+  pub fd: I32,
+  pub flags: U32,
+  pub c_handle_addr: U64,
+  pub send_queue_size: U64,
+  pub send_queue_count: U64,
+  pub send_queue: Vec[UdpSendState],
+  pub send_head: Int,
+}
+
+/// Active POSIX signal watcher (`uv_signal_t`) backed by Darwin `EVFILT_SIGNAL`.
+pub type SignalWatch = {
+  pub slot_idx: I32,
+  pub slot_gen: I32,
+  pub signum: I32,
+  pub oneshot: Bool,
+  pub c_handle_addr: U64,
+}
+
+/// Active child-process watcher (`uv_process_t`) backed by Darwin `EVFILT_PROC` (`NOTE_EXIT`).
+pub type ProcWatch = {
+  pub slot_idx: I32,
+  pub slot_gen: I32,
+  pub pid: I32,
+  pub c_handle_addr: U64,
+}
+
+/// Pure safe I/O multiplexer and stream/UDP/signal/process registry owned by `LoopCore`.
+pub type IoTable = {
+  pub fd_to_watcher: Vec[I32],
+  pub watchers: Vec[IoWatcher],
+  pub free_watchers: Vec[Int],
+  pub dirty_watchers: Vec[I32],
+  pub active_io_count: Int,
+  pub streams: Vec[StreamState],
+  pub free_streams: Vec[Int],
+  pub udps: Vec[UdpState],
+  pub free_udps: Vec[Int],
+  pub done_reqs: Vec[DoneReq],
+  pub done_head: Int,
+  pub signal_watches: Vec[SignalWatch],
+  pub proc_watches: Vec[ProcWatch],
+}
+
+pub fn io_table_new() -> iso IoTable = IoTable {
+  fd_to_watcher: [],
+  watchers: [],
+  free_watchers: [],
+  dirty_watchers: [],
+  active_io_count: 0,
+  streams: [],
+  free_streams: [],
+  udps: [],
+  free_udps: [],
+  done_reqs: [],
+  done_head: 0,
+  signal_watches: [],
+  proc_watches: [],
+}
+
+fn empty_watcher() -> IoWatcher = IoWatcher {
+  fd: -1i32,
+  slot_idx: -1i32,
+  slot_gen: 0i32,
+  kind: 0i32,
+  pevents: 0u32,
+  events: 0u32,
+  flags: 0u32,
+  _pad: 0u32,
+}
+
+fn empty_stream() -> iso StreamState = StreamState {
+  alive: false,
+  fd: -1i32,
+  accepted_fd: -1i32,
+  flags: STREAM_READABLE | STREAM_WRITABLE,
+  c_handle_addr: 0u64,
+  connect_req_addr: 0u64,
+  shutdown_req_addr: 0u64,
+  write_queue_size: 0u64,
+  write_queue: [],
+  write_head: 0,
+  pipe_path: [],
+  keepalive_delay: 0u32,
+}
+
+fn empty_udp() -> iso UdpState = UdpState {
+  alive: false,
+  fd: -1i32,
+  flags: 0u32,
+  c_handle_addr: 0u64,
+  send_queue_size: 0u64,
+  send_queue_count: 0u64,
+  send_queue: [],
+  send_head: 0,
+}
+
+fn ensure_fd_cap(tbl: mut IoTable, fd: Int) {
+  if fd < 0 { return }
+  while tbl.fd_to_watcher.len <= fd {
+    tbl.fd_to_watcher.push(-1i32)
+  }
+}
+
+/// Allocates a new `StreamState` index for a TCP or Pipe handle.
+pub fn io_alloc_stream(tbl: mut IoTable, c_handle_addr: U64) -> Int {
+  let idx = match tbl.free_streams.pop() {
+    Some(fi) => fi,
+    None => {
+      let ni = tbl.streams.len
+      tbl.streams.push(empty_stream())
+      ni
+    }
+  }
+  if idx >= 0 and idx < tbl.streams.len {
+    tbl.streams[idx] = StreamState {
+      alive: true,
+      fd: -1i32,
+      accepted_fd: -1i32,
+      flags: STREAM_READABLE | STREAM_WRITABLE,
+      c_handle_addr: c_handle_addr,
+      connect_req_addr: 0u64,
+      shutdown_req_addr: 0u64,
+      write_queue_size: 0u64,
+      write_queue: [],
+      write_head: 0,
+      pipe_path: [],
+      keepalive_delay: 0u32,
+    }
+  }
+  idx
+}
+
+pub fn io_free_stream(tbl: mut IoTable, idx: Int) {
+  if idx < 0 or idx >= tbl.streams.len { return }
+  tbl.streams[idx] = empty_stream()
+  tbl.free_streams.push(idx)
+}
+
+/// Allocates a new `UdpState` index for a UDP handle.
+pub fn io_alloc_udp(tbl: mut IoTable, c_handle_addr: U64) -> Int {
+  let idx = match tbl.free_udps.pop() {
+    Some(fi) => fi,
+    None => {
+      let ni = tbl.udps.len
+      tbl.udps.push(empty_udp())
+      ni
+    }
+  }
+  if idx >= 0 and idx < tbl.udps.len {
+    tbl.udps[idx] = UdpState {
+      alive: true,
+      fd: -1i32,
+      flags: 0u32,
+      c_handle_addr: c_handle_addr,
+      send_queue_size: 0u64,
+      send_queue_count: 0u64,
+      send_queue: [],
+      send_head: 0,
+    }
+  }
+  idx
+}
+
+pub fn io_free_udp(tbl: mut IoTable, idx: Int) {
+  if idx < 0 or idx >= tbl.udps.len { return }
+  tbl.udps[idx] = empty_udp()
+  tbl.free_udps.push(idx)
+}
+
+/// Starts or updates an I/O watcher on `fd` with desired event mask `add_events` (`IO_READ` | `IO_WRITE`).
+pub fn io_start(
+  tbl: mut IoTable,
+  fd: I32,
+  slot_idx: Int,
+  slot_gen: Int,
+  kind: Int,
+  add_events: U32,
+) {
+  let fdi = fd.to_int()
+  if fdi < 0 { return }
+  ensure_fd_cap(tbl, fdi)
+  if fdi >= tbl.fd_to_watcher.len { return }
+  let existing = tbl.fd_to_watcher[fdi].to_int()
+  let wid = if existing >= 0 and existing < tbl.watchers.len {
+    existing
+  } else {
+    let nw = match tbl.free_watchers.pop() {
+      Some(fi) => fi,
+      None => {
+        let ni = tbl.watchers.len
+        tbl.watchers.push(empty_watcher())
+        ni
+      }
+    }
+    if nw < 0 or nw >= tbl.watchers.len { return }
+    tbl.watchers[nw] = IoWatcher {
+      fd: fd,
+      slot_idx: slot_idx.to_i32(),
+      slot_gen: slot_gen.to_i32(),
+      kind: kind.to_i32(),
+      pevents: 0u32,
+      events: 0u32,
+      flags: W_ALIVE,
+      _pad: 0u32,
+    }
+    tbl.fd_to_watcher[fdi] = nw.to_i32()
+    tbl.active_io_count = tbl.active_io_count.wrapping_add(1)
+    nw
+  }
+  if wid < 0 or wid >= tbl.watchers.len { return }
+  let w = tbl.watchers[wid]
+  let new_pevents = w.pevents | add_events
+  let already_dirty = (w.flags & W_DIRTY) != 0u32
+  let need_dirty = new_pevents != w.events
+  let new_flags = if need_dirty { w.flags | W_DIRTY } else { w.flags }
+  tbl.watchers[wid] = IoWatcher {
+    ..w,
+    slot_idx: slot_idx.to_i32(),
+    slot_gen: slot_gen.to_i32(),
+    kind: kind.to_i32(),
+    pevents: new_pevents,
+    flags: new_flags,
+  }
+  if need_dirty and not already_dirty {
+    tbl.dirty_watchers.push(wid.to_i32())
+  }
+}
+
+/// Clears `rem_events` from the watcher on `fd` (does not remove fd mapping until `io_close_fd`).
+pub fn io_stop(tbl: mut IoTable, fd: I32, rem_events: U32) {
+  let fdi = fd.to_int()
+  if fdi < 0 or fdi >= tbl.fd_to_watcher.len { return }
+  let wid = tbl.fd_to_watcher[fdi].to_int()
+  if wid < 0 or wid >= tbl.watchers.len { return }
+  let w = tbl.watchers[wid]
+  let new_pevents = w.pevents & (0xFFFF_FFFFu32 ^ rem_events)
+  let already_dirty = (w.flags & W_DIRTY) != 0u32
+  let need_dirty = new_pevents != w.events
+  let new_flags = if need_dirty { w.flags | W_DIRTY } else { w.flags }
+  tbl.watchers[wid] = IoWatcher { ..w, pevents: new_pevents, flags: new_flags }
+  if need_dirty and not already_dirty {
+    tbl.dirty_watchers.push(wid.to_i32())
+  }
+}
+
+/// Completely unregisters and recycles the watcher for `fd` (call before `close(fd)`).
+/// Returns any pending kernel `EV_DELETE` changes needed if the fd is NOT being closed immediately.
+pub fn io_close_fd(tbl: mut IoTable, fd: I32) {
+  let fdi = fd.to_int()
+  if fdi < 0 or fdi >= tbl.fd_to_watcher.len { return }
+  let wid = tbl.fd_to_watcher[fdi].to_int()
+  tbl.fd_to_watcher[fdi] = -1i32
+  if wid < 0 or wid >= tbl.watchers.len { return }
+  let w = tbl.watchers[wid]
+  if (w.flags & W_ALIVE) != 0u32 {
+    if tbl.active_io_count > 0 { tbl.active_io_count -= 1 }
+    tbl.watchers[wid] = empty_watcher()
+    tbl.free_watchers.push(wid)
+  }
+}
+
+/// Drains `dirty_watchers` into a minimal batch of kqueue filter add/delete operations
+/// and advances each watcher's `events` to match `pevents`.
+pub fn io_collect_changes(tbl: mut IoTable) -> Vec[IoChange] {
+  let out: mut Vec[IoChange] = []
+  let mut i = 0
+  while i < tbl.dirty_watchers.len {
+    let wid = tbl.dirty_watchers[i].to_int()
+    if wid >= 0 and wid < tbl.watchers.len {
+      let w = tbl.watchers[wid]
+      if (w.flags & W_ALIVE) != 0u32 and w.fd >= 0i32 {
+        let want_r = (w.pevents & (IO_READ | IO_DISCONNECT)) != 0u32
+        let have_r = (w.events & (IO_READ | IO_DISCONNECT)) != 0u32
+        if want_r and not have_r {
+          out.push(IoChange { fd: w.fd, op: IO_CHG_ADD_READ })
+        } else if not want_r and have_r {
+          out.push(IoChange { fd: w.fd, op: IO_CHG_DEL_READ })
+        }
+        let want_w = (w.pevents & IO_WRITE) != 0u32
+        let have_w = (w.events & IO_WRITE) != 0u32
+        if want_w and not have_w {
+          out.push(IoChange { fd: w.fd, op: IO_CHG_ADD_WRITE })
+        } else if not want_w and have_w {
+          out.push(IoChange { fd: w.fd, op: IO_CHG_DEL_WRITE })
+        }
+        tbl.watchers[wid] = IoWatcher {
+          ..w,
+          events: w.pevents,
+          flags: w.flags & (0xFFFF_FFFFu32 ^ W_DIRTY),
+        }
+      }
+    }
+    i += 1
+  }
+  tbl.dirty_watchers.clear()
+  out
+}
+
+/// Looks up the active watcher registered for `fd`, returning `None` if closed or unknown.
+pub fn io_lookup_fd(tbl: rd IoTable, fd: I32) -> Option[IoWatcher] {
+  let fdi = fd.to_int()
+  if fdi < 0 or fdi >= tbl.fd_to_watcher.len { return None }
+  let wid = tbl.fd_to_watcher[fdi].to_int()
+  if wid < 0 or wid >= tbl.watchers.len { return None }
+  let w = tbl.watchers[wid]
+  if (w.flags & W_ALIVE) == 0u32 { None } else { Some(w) }
+}
+
+/// Returns `true` if `fd` is already associated with any live stream, UDP, or poll watcher.
+pub fn io_fd_exists(tbl: rd IoTable, fd: I32) -> Bool {
+  if io_lookup_fd(tbl, fd).is_some() { return true }
+  let mut i = 0
+  while i < tbl.streams.len {
+    if tbl.streams[i].alive and tbl.streams[i].fd == fd { return true }
+    i += 1
+  }
+  let mut j = 0
+  while j < tbl.udps.len {
+    if tbl.udps[j].alive and tbl.udps[j].fd == fd { return true }
+    j += 1
+  }
+  false
+}
+
+/// Pushes a completed request onto the O(1) pending completion queue.
+pub fn io_push_done(
+  tbl: mut IoTable,
+  req_addr: U64,
+  handle_slot_idx: Int,
+  handle_slot_gen: Int,
+  req_kind: I32,
+  status: I32,
+) {
+  tbl.done_reqs.push(DoneReq {
+    req_addr: req_addr,
+    handle_slot_idx: handle_slot_idx.to_i32(),
+    handle_slot_gen: handle_slot_gen.to_i32(),
+    req_kind: req_kind,
+    status: status,
+  })
+}
+
+pub fn io_has_done(tbl: rd IoTable) -> Bool = tbl.done_head < tbl.done_reqs.len
+
+pub fn io_pop_done(tbl: mut IoTable) -> Option[DoneReq] {
+  let head = tbl.done_head
+  if head < 0 or head >= tbl.done_reqs.len { return None }
+  let item = tbl.done_reqs[head]
+  tbl.done_head = head + 1
+  if tbl.done_head >= tbl.done_reqs.len {
+    tbl.done_reqs.clear()
+    tbl.done_head = 0
+  }
+  Some(item)
+}
+
+/// Queues a stream write request and updates `write_queue_size`.
+pub fn stream_enqueue_write(
+  tbl: mut IoTable,
+  sidx: Int,
+  req_addr: U64,
+  bufs: iso Vec[RawBuf],
+  total_len: U64,
+) {
+  if sidx < 0 or sidx >= tbl.streams.len { return }
+  tbl.streams[sidx].write_queue.push(WriteReqState {
+    req_addr: req_addr,
+    bufs: bufs,
+    buf_idx: 0,
+    buf_off: 0u64,
+    total_remaining: total_len,
+  })
+  tbl.streams[sidx].write_queue_size = tbl.streams[sidx].write_queue_size.wrapping_add(total_len)
+}
+
+pub fn stream_has_pending_writes(tbl: rd IoTable, sidx: Int) -> Bool {
+  if sidx < 0 or sidx >= tbl.streams.len { return false }
+  tbl.streams[sidx].write_head < tbl.streams[sidx].write_queue.len
+}
+
+/// Advances the front write request by `written` bytes; pops & returns `(req_addr, true)` if finished.
+pub fn stream_advance_write(tbl: mut IoTable, sidx: Int, written: U64) -> Option[U64] {
+  if sidx < 0 or sidx >= tbl.streams.len { return None }
+  let head = tbl.streams[sidx].write_head
+  if head < 0 or head >= tbl.streams[sidx].write_queue.len { return None }
+  if tbl.streams[sidx].write_queue_size >= written {
+    tbl.streams[sidx].write_queue_size -= written
+  } else {
+    tbl.streams[sidx].write_queue_size = 0u64
+  }
+  let mut rem = written
+  let mut bi = tbl.streams[sidx].write_queue[head].buf_idx
+  let mut boff = tbl.streams[sidx].write_queue[head].buf_off
+  let nbufs = tbl.streams[sidx].write_queue[head].bufs.len
+  while rem > 0u64 and bi >= 0 and bi < nbufs {
+    let blen = tbl.streams[sidx].write_queue[head].bufs[bi].len
+    let avail = if blen > boff { blen - boff } else { 0u64 }
+    if rem >= avail {
+      rem -= avail
+      bi += 1
+      boff = 0u64
+    } else {
+      boff += rem
+      rem = 0u64
+    }
+  }
+  if tbl.streams[sidx].write_queue[head].total_remaining > written {
+    tbl.streams[sidx].write_queue[head].total_remaining -= written
+  } else {
+    tbl.streams[sidx].write_queue[head].total_remaining = 0u64
+  }
+  tbl.streams[sidx].write_queue[head].buf_idx = bi
+  tbl.streams[sidx].write_queue[head].buf_off = boff
+  if bi >= nbufs or tbl.streams[sidx].write_queue[head].total_remaining == 0u64 {
+    let done_addr = tbl.streams[sidx].write_queue[head].req_addr
+    tbl.streams[sidx].write_head = head + 1
+    if tbl.streams[sidx].write_head >= tbl.streams[sidx].write_queue.len {
+      tbl.streams[sidx].write_queue.clear()
+      tbl.streams[sidx].write_head = 0
+    }
+    return Some(done_addr)
+  }
+  None
+}
+
+/// Returns the next contiguous `(base_addr, len)` slice to write from the head write request.
+pub fn stream_front_write_slice(tbl: rd IoTable, sidx: Int) -> Option[(U64, U64)] {
+  if sidx < 0 or sidx >= tbl.streams.len { return None }
+  let head = tbl.streams[sidx].write_head
+  if head < 0 or head >= tbl.streams[sidx].write_queue.len { return None }
+  let mut bi = tbl.streams[sidx].write_queue[head].buf_idx
+  let mut boff = tbl.streams[sidx].write_queue[head].buf_off
+  let nbufs = tbl.streams[sidx].write_queue[head].bufs.len
+  while bi >= 0 and bi < nbufs {
+    let b = tbl.streams[sidx].write_queue[head].bufs[bi]
+    if b.len > boff {
+      return Some((b.base.wrapping_add(boff), b.len - boff))
+    }
+    bi += 1
+    boff = 0u64
+  }
+  None
+}
+
+/// Translates a POSIX `waitpid` status integer into `(exit_status, term_signal)` matching libuv.
+pub fn decode_wait_status(wstatus: I32) -> (I64, I32) {
+  let ws = wstatus.to_int()
+  let sig = ws & 0x7F
+  if sig == 0 {
+    (((ws >> 8) & 0xFF).to_i64(), 0i32)
+  } else {
+    (0i64, sig.to_i32())
+  }
+}
+
+/// Translates Darwin `getaddrinfo` / `getnameinfo` `EAI_*` error codes into `UV_EAI_*`.
+pub fn translate_eai_error(eai: I32) -> I32 {
+  let e = eai.to_int()
+  if e == 0 { return 0i32 }
+  if e == 2 { return -3001i32 } // EAI_AGAIN -> UV_EAI_AGAIN
+  if e == 3 { return -3002i32 } // EAI_BADFLAGS -> UV_EAI_BADFLAGS
+  if e == 4 { return -3004i32 } // EAI_FAIL -> UV_EAI_FAIL
+  if e == 5 { return -3005i32 } // EAI_FAMILY -> UV_EAI_FAMILY
+  if e == 6 { return -3006i32 } // EAI_MEMORY -> UV_EAI_MEMORY
+  if e == 8 { return -3008i32 } // EAI_NONAME -> UV_EAI_NONAME
+  if e == 9 { return -3010i32 } // EAI_SERVICE -> UV_EAI_SERVICE
+  if e == 10 { return -3011i32 } // EAI_SOCKTYPE -> UV_EAI_SOCKTYPE
+  -3004i32
+}
+
+/// Registers a signal watch; returns the previous count of watchers on `signum`.
+pub fn io_add_signal(
+  tbl: mut IoTable,
+  slot_idx: Int,
+  slot_gen: Int,
+  signum: I32,
+  oneshot: Bool,
+  c_handle_addr: U64,
+) -> Int {
+  let mut prev = 0
+  let mut i = 0
+  while i < tbl.signal_watches.len {
+    if tbl.signal_watches[i].signum == signum { prev += 1 }
+    i += 1
+  }
+  tbl.signal_watches.push(SignalWatch {
+    slot_idx: slot_idx.to_i32(),
+    slot_gen: slot_gen.to_i32(),
+    signum: signum,
+    oneshot: oneshot,
+    c_handle_addr: c_handle_addr,
+  })
+  tbl.active_io_count = tbl.active_io_count.wrapping_add(1)
+  prev
+}
+
+/// Removes a signal watch by `(slot_idx, slot_gen)`; returns `(removed_signum, remaining_count_for_signum)`.
+pub fn io_remove_signal(tbl: mut IoTable, slot_idx: Int, slot_gen: Int) -> (I32, Int) {
+  let mut removed_sig = 0i32
+  let mut i = 0
+  while i < tbl.signal_watches.len {
+    let w = tbl.signal_watches[i]
+    if w.slot_idx.to_int() == slot_idx and w.slot_gen.to_int() == slot_gen {
+      removed_sig = w.signum
+      let _ = tbl.signal_watches.remove(i)
+      if tbl.active_io_count > 0 { tbl.active_io_count -= 1 }
+      break
+    }
+    i += 1
+  }
+  if removed_sig == 0i32 { return (0i32, 0) }
+  let mut rem = 0
+  let mut j = 0
+  while j < tbl.signal_watches.len {
+    if tbl.signal_watches[j].signum == removed_sig { rem += 1 }
+    j += 1
+  }
+  (removed_sig, rem)
+}
+
+pub fn io_snapshot_signals(tbl: rd IoTable, signum: I32) -> Vec[SignalWatch] {
+  let out: mut Vec[SignalWatch] = []
+  let mut i = 0
+  while i < tbl.signal_watches.len {
+    let w = tbl.signal_watches[i]
+    if w.signum == signum {
+      out.push(w)
+    }
+    i += 1
+  }
+  out
+}
+
+pub fn io_add_proc(tbl: mut IoTable, slot_idx: Int, slot_gen: Int, pid: I32, c_handle_addr: U64) {
+  tbl.proc_watches.push(ProcWatch {
+    slot_idx: slot_idx.to_i32(),
+    slot_gen: slot_gen.to_i32(),
+    pid: pid,
+    c_handle_addr: c_handle_addr,
+  })
+  tbl.active_io_count = tbl.active_io_count.wrapping_add(1)
+}
+
+pub fn io_take_proc_by_pid(tbl: mut IoTable, pid: I32) -> Option[ProcWatch] {
+  let mut i = 0
+  while i < tbl.proc_watches.len {
+    let w = tbl.proc_watches[i]
+    if w.pid == pid {
+      let _ = tbl.proc_watches.remove(i)
+      if tbl.active_io_count > 0 { tbl.active_io_count -= 1 }
+      return Some(w)
+    }
+    i += 1
+  }
+  None
+}
+
+pub fn io_remove_proc_by_slot(tbl: mut IoTable, slot_idx: Int, slot_gen: Int) {
+  let mut i = 0
+  while i < tbl.proc_watches.len {
+    let w = tbl.proc_watches[i]
+    if w.slot_idx.to_int() == slot_idx and w.slot_gen.to_int() == slot_gen {
+      let _ = tbl.proc_watches.remove(i)
+      if tbl.active_io_count > 0 { tbl.active_io_count -= 1 }
+      return
+    }
+    i += 1
+  }
+}
+
+test "io_table batches deferred kqueue add/delete changes and advances write queue" {
+  let tbl: mut IoTable = io_table_new()
+  io_start(tbl, 7i32, 0, 1, UV_TCP, IO_READ)
+  io_start(tbl, 7i32, 0, 1, UV_TCP, IO_WRITE)
+  let c1 = io_collect_changes(tbl)
+  assert c1.len == 2
+  assert c1[0].fd == 7i32 and c1[0].op == IO_CHG_ADD_READ
+  assert c1[1].fd == 7i32 and c1[1].op == IO_CHG_ADD_WRITE
+
+  // Stopping WRITE emits only DEL_WRITE
+  io_stop(tbl, 7i32, IO_WRITE)
+  let c2 = io_collect_changes(tbl)
+  assert c2.len == 1
+  assert c2[0].fd == 7i32 and c2[0].op == IO_CHG_DEL_WRITE
+
+  // Stream multi-buf write queue advances across buffer boundaries
+  let sidx = io_alloc_stream(tbl, 0x1000u64)
+  let bufs: iso Vec[RawBuf] = [RawBuf { base: 0x100u64, len: 4u64 }, RawBuf { base: 0x200u64, len: 6u64 }]
+  stream_enqueue_write(tbl, sidx, 0x9000u64, bufs, 10u64)
+  assert tbl.streams[sidx].write_queue_size == 10u64
+  assert stream_advance_write(tbl, sidx, 3u64) == None
+  assert tbl.streams[sidx].write_queue_size == 7u64
+  let Some((baddr, blen)) = stream_front_write_slice(tbl, sidx) else { assert false; return }
+  assert baddr == 0x103u64 and blen == 1u64
+  let Some(done) = stream_advance_write(tbl, sidx, 7u64) else { assert false; return }
+  assert done == 0x9000u64
+  assert tbl.streams[sidx].write_queue_size == 0u64
+  assert not stream_has_pending_writes(tbl, sidx)
+}
