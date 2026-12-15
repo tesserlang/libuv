@@ -6,6 +6,26 @@ allow_effects = []
 allow_unsafe = false
 allow_extern = []
 
+[modules."uv.c_types"]
+allow_effects = ["Unsafe"]
+allow_unsafe = true
+allow_extern = []
+
+[modules."uv.net_abi"]
+allow_effects = ["Unsafe"]
+allow_unsafe = true
+allow_extern = []
+
+[modules."uv.sys_ext_abi"]
+allow_effects = ["Unsafe"]
+allow_unsafe = true
+allow_extern = []
+
+[modules."uv.c_abi"]
+allow_effects = ["Unsafe"]
+allow_unsafe = true
+allow_extern = []
+
 [modules."uv.sys_abi"]
 allow_effects = ["Unsafe"]
 allow_unsafe = true

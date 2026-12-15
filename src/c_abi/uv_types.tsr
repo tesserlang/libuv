@@ -1,0 +1,423 @@
+/// Shared stock `<uv.h>` v1.50.0 Darwin arm64 C-layout structs and boundary helpers.
+/// Manifest budget: `allow_effects = ["Unsafe"]`, `allow_unsafe = true`, `allow_extern = []`.
+mod uv.c_types
+
+use std.ffi.{CChar, CInt, CSize, CSSize, CUInt, CVoid, Ptr, offset_of, size_of}
+use uv.core.loop_state.{LoopCore, loop_alive}
+use uv.core.types.{FLAG_REF, HandleId, MAGIC_UV_HANDLE, MAGIC_UV_LOOP}
+
+pub extern "C" type UvBuf = {
+  pub base: Option[Ptr[mut CChar]],
+  pub len: CSize,
+}
+
+pub extern "C" type UvTimespec64 = {
+  pub tv_sec: I64,
+  pub tv_nsec: I32,
+}
+
+pub extern "C" type UvLoop = {
+  pub data: Option[Ptr[mut CVoid]],
+  pub active_handles: CUInt,
+  pub _pad0: U32,
+  pub handle_queue: [U64; 2],
+  pub active_reqs_count: CUInt,
+  pub _pad1: [U32; 3],
+  pub stop_flag: CUInt,
+  pub _pad2: U32,
+  pub magic: U64,
+  pub box_addr: U64,
+  pub kq_fd: CInt,
+  pub async_notified: CInt,
+  pub in_poll: CInt,
+  pub _pad3: U32,
+  pub _priv_pre: [U64; 79],
+  pub time: U64,
+  pub _priv_post: [U64; 43],
+}
+
+pub extern "C" type UvHandle = {
+  pub data: Option[Ptr[mut CVoid]],
+  pub loop_ptr: Option[Ptr[mut UvLoop]],
+  pub handle_type: CInt,
+  pub _pad0: U32,
+  pub close_cb: Option[extern "C" fn(Ptr[mut UvHandle]) -> Unit],
+  pub handle_queue: [U64; 2],
+  pub slot_idx: I64,
+  pub slot_gen: I64,
+  pub magic: U64,
+  pub reserved3: U64,
+  pub next_closing: U64,
+  pub flags: CUInt,
+  pub _pad1: U32,
+}
+
+pub extern "C" type UvTimer = {
+  pub base: UvHandle,
+  pub timer_cb: Option[extern "C" fn(Ptr[mut UvTimer]) -> Unit],
+  pub _node: [U64; 3],
+  pub timeout: U64,
+  pub repeat: U64,
+  pub start_id: U64,
+}
+
+pub extern "C" type UvHook = {
+  pub base: UvHandle,
+  pub cb: Option[extern "C" fn(Ptr[mut UvHook]) -> Unit],
+  pub _queue: [U64; 2],
+}
+
+pub extern "C" type UvAsync = {
+  pub base: UvHandle,
+  pub async_cb: Option[extern "C" fn(Ptr[mut UvAsync]) -> Unit],
+  pub _queue: [U64; 2],
+  pub pending: CInt,
+  pub _pad: U32,
+}
+
+pub extern "C" type UvStream = {
+  pub base: UvHandle,
+  pub write_queue_size: CSize,
+  pub alloc_cb: Option[extern "C" fn(Ptr[mut UvHandle], CSize, Ptr[mut UvBuf]) -> Unit],
+  pub read_cb: Option[extern "C" fn(Ptr[mut UvStream], CSSize, Ptr[UvBuf]) -> Unit],
+  pub connect_req: Option[Ptr[mut CVoid]],
+  pub shutdown_req: Option[Ptr[mut CVoid]],
+  pub _stream_pad: [U64; 12],
+  pub connection_cb: Option[extern "C" fn(Ptr[mut UvStream], CInt) -> Unit],
+  pub _stream_tail: [U64; 3],
+}
+
+pub extern "C" type UvTcp = {
+  pub stream: UvStream,
+}
+
+pub extern "C" type UvPipe = {
+  pub stream: UvStream,
+  pub ipc: CInt,
+  pub _pad: U32,
+  pub pipe_fname: Option[Ptr[CChar]],
+}
+
+pub extern "C" type UvUdp = {
+  pub base: UvHandle,
+  pub send_queue_size: CSize,
+  pub send_queue_count: CSize,
+  pub alloc_cb: Option[extern "C" fn(Ptr[mut UvHandle], CSize, Ptr[mut UvBuf]) -> Unit],
+  pub recv_cb: Option[extern "C" fn(Ptr[mut UvUdp], CSSize, Ptr[UvBuf], Option[Ptr[CVoid]], CUInt) -> Unit],
+  pub _udp_tail: [U64; 12],
+}
+
+pub extern "C" type UvPoll = {
+  pub base: UvHandle,
+  pub poll_cb: Option[extern "C" fn(Ptr[mut UvPoll], CInt, CInt) -> Unit],
+  pub _poll_tail: [U64; 8],
+}
+
+pub extern "C" type UvSignal = {
+  pub base: UvHandle,
+  pub signal_cb: Option[extern "C" fn(Ptr[mut UvSignal], CInt) -> Unit],
+  pub signum: CInt,
+  pub _pad0: U32,
+  pub _signal_tail: [U64; 5],
+}
+
+pub extern "C" type UvProcess = {
+  pub base: UvHandle,
+  pub exit_cb: Option[extern "C" fn(Ptr[mut UvProcess], I64, CInt) -> Unit],
+  pub pid: CInt,
+  pub _pad0: U32,
+  pub _proc_tail: [U64; 3],
+}
+
+pub extern "C" type UvStdioContainer = {
+  pub flags: CInt,
+  pub _pad0: U32,
+  pub data: U64, // union { uv_stream_t* stream; int fd; }
+}
+
+pub extern "C" type UvProcessOptions = {
+  pub exit_cb: Option[extern "C" fn(Ptr[mut UvProcess], I64, CInt) -> Unit],
+  pub file: Option[Ptr[CChar]],
+  pub args: Option[Ptr[CVoid]],
+  pub env: Option[Ptr[CVoid]],
+  pub cwd: Option[Ptr[CChar]],
+  pub flags: CUInt,
+  pub stdio_count: CInt,
+  pub stdio: Option[Ptr[UvStdioContainer]],
+  pub uid: U32,
+  pub gid: U32,
+}
+
+pub extern "C" type UvTty = {
+  pub stream: UvStream,
+  pub _tty_tail: [U64; 10],
+}
+
+pub extern "C" type UvTimespec = {
+  pub tv_sec: I64,
+  pub tv_nsec: I64,
+}
+
+pub extern "C" type UvStat = {
+  pub st_dev: U64,
+  pub st_mode: U64,
+  pub st_nlink: U64,
+  pub st_uid: U64,
+  pub st_gid: U64,
+  pub st_rdev: U64,
+  pub st_ino: U64,
+  pub st_size: U64,
+  pub st_blksize: U64,
+  pub st_blocks: U64,
+  pub st_flags: U64,
+  pub st_gen: U64,
+  pub st_atim: UvTimespec,
+  pub st_mtim: UvTimespec,
+  pub st_ctim: UvTimespec,
+  pub st_birthtim: UvTimespec,
+}
+
+pub extern "C" type UvFs = {
+  pub base: UvReq,
+  pub fs_type: CInt,
+  pub _pad0: U32,
+  pub loop_ptr: Option[Ptr[mut UvLoop]],
+  pub cb: Option[extern "C" fn(Ptr[mut UvFs]) -> Unit],
+  pub result: CSSize,
+  pub ptr: Option[Ptr[mut CVoid]],
+  pub path: Option[Ptr[CChar]],
+  pub statbuf: UvStat,
+  pub _fs_tail: [U64; 21],
+}
+
+pub extern "C" type UvGetAddrInfo = {
+  pub base: UvReq,
+  pub loop_ptr: Option[Ptr[mut UvLoop]],
+  pub _work_req: [U64; 5],
+  pub cb: Option[extern "C" fn(Ptr[mut UvGetAddrInfo], CInt, Option[Ptr[mut CVoid]]) -> Unit],
+  pub _hints: U64,
+  pub _hostname: U64,
+  pub _service: U64,
+  pub addrinfo: Option[Ptr[mut CVoid]],
+  pub retcode: CInt,
+  pub _pad0: U32,
+}
+
+pub extern "C" type UvGetNameInfo = {
+  pub base: UvReq,
+  pub loop_ptr: Option[Ptr[mut UvLoop]],
+  pub _work_req: [U64; 5],
+  pub getnameinfo_cb: Option[extern "C" fn(Ptr[mut UvGetNameInfo], CInt, Ptr[CChar], Ptr[CChar]) -> Unit],
+  pub _storage: [U8; 132],
+  pub host: [CChar; 1025],
+  pub service: [CChar; 32],
+  pub _pad_tail: [U8; 3],
+  pub retcode: CInt,
+  pub _pad_end: U32,
+}
+
+pub extern "C" type UvReq = {
+  pub data: Option[Ptr[mut CVoid]],
+  pub req_type: CInt,
+  pub _pad0: U32,
+  pub reserved: [U64; 6],
+}
+
+pub extern "C" type UvWork = {
+  pub base: UvReq,
+  pub loop_ptr: Option[Ptr[mut UvLoop]],
+  pub work_cb: Option[extern "C" fn(Ptr[mut UvWork]) -> Unit],
+  pub after_work_cb: Option[extern "C" fn(Ptr[mut UvWork], CInt) -> Unit],
+  pub _work_priv: [U64; 5],
+}
+
+pub extern "C" type UvConnect = {
+  pub base: UvReq,
+  pub cb: Option[extern "C" fn(Ptr[mut UvConnect], CInt) -> Unit],
+  pub handle: Option[Ptr[mut UvStream]],
+  pub _queue: [U64; 2],
+}
+
+pub extern "C" type UvWrite = {
+  pub base: UvReq,
+  pub cb: Option[extern "C" fn(Ptr[mut UvWrite], CInt) -> Unit],
+  pub send_handle: Option[Ptr[mut UvStream]],
+  pub handle: Option[Ptr[mut UvStream]],
+  pub _tail: [U64; 13],
+}
+
+pub extern "C" type UvShutdown = {
+  pub base: UvReq,
+  pub handle: Option[Ptr[mut UvStream]],
+  pub cb: Option[extern "C" fn(Ptr[mut UvShutdown], CInt) -> Unit],
+}
+
+pub extern "C" type UvUdpSend = {
+  pub base: UvReq,
+  pub handle: Option[Ptr[mut UvUdp]],
+  pub cb: Option[extern "C" fn(Ptr[mut UvUdpSend], CInt) -> Unit],
+  pub _tail: [U64; 30],
+}
+
+// Darwin BSD sockaddr layouts (verified against <netinet/in.h> & <sys/un.h>)
+pub extern "C" type SockAddrIn = {
+  pub sin_len: U8,
+  pub sin_family: U8,
+  pub sin_port: U16,
+  pub sin_addr: U32,
+  pub sin_zero: [U8; 8],
+}
+
+pub extern "C" type SockAddrIn6 = {
+  pub sin6_len: U8,
+  pub sin6_family: U8,
+  pub sin6_port: U16,
+  pub sin6_flowinfo: U32,
+  pub sin6_addr: [U8; 16],
+  pub sin6_scope_id: U32,
+}
+
+pub extern "C" type SockAddrUn = {
+  pub sun_len: U8,
+  pub sun_family: U8,
+  pub sun_path: [U8; 104],
+}
+
+pub type DoneWork = {
+  pub work_addr: U64,
+  pub thread_id: U64,
+  pub status: CInt,
+}
+
+pub type WorkSync = {
+  pub mutex_buf: [U64; 8],
+  pub done: Vec[DoneWork],
+}
+
+pub type LoopBox = {
+  pub core: LoopCore,
+  pub work_sync_addr: U64,
+  pub last_synced_active_handles: Int,
+}
+
+pub fn sync_loop_fields(lp: mut UvLoop, lb: mut LoopBox) {
+  let delta = lb.core.active_handles - lb.last_synced_active_handles
+  if delta != 0 {
+    lp.active_handles = lp.active_handles.wrapping_add(delta.to_u32())
+    lb.last_synced_active_handles = lb.core.active_handles
+  }
+  lp.active_reqs_count = lb.core.active_reqs.to_u32()
+  lp.stop_flag = lb.core.stop_flag.to_u32()
+  lp.time = lb.core.time
+}
+
+pub fn is_loop_alive(lp: rd UvLoop, lb: rd LoopBox) -> Bool =
+  lp.active_handles > 0u32 or loop_alive(lb.core)
+
+pub fn loop_box_ptr(lp: rd UvLoop) -> Option[Ptr[mut LoopBox]] {
+  if lp.magic != MAGIC_UV_LOOP or lp.box_addr == 0u64 { return None }
+  unsafe { Ptr.from_addr@[LoopBox](lp.box_addr) }
+}
+
+pub fn handle_id_of(h: rd UvHandle) -> Option[HandleId] {
+  if h.magic != MAGIC_UV_HANDLE { return None }
+  Some(HandleId { idx: h.slot_idx.to_int(), gen: h.slot_gen.to_int() })
+}
+
+pub fn init_base_handle(
+  lp_ptr: Ptr[mut UvLoop],
+  h: mut UvHandle,
+  kind: Int,
+  id: HandleId,
+) {
+  h.loop_ptr = Some(lp_ptr)
+  h.handle_type = kind.to_i32()
+  h.close_cb = None
+  h.slot_idx = id.idx.to_i64()
+  h.slot_gen = id.gen.to_i64()
+  h.magic = MAGIC_UV_HANDLE
+  h.reserved3 = 0u64
+  h.next_closing = 0u64
+  h.flags = FLAG_REF
+}
+
+test "Phase 2 stock uv.h v1.50.0 stream, TCP, pipe, UDP, poll, and req layouts match Darwin arm64 ABI" {
+  assert size_of@[UvStream]() == 264
+  assert offset_of@[UvStream]("write_queue_size") == 96
+  assert offset_of@[UvStream]("alloc_cb") == 104
+  assert offset_of@[UvStream]("read_cb") == 112
+  assert offset_of@[UvStream]("connect_req") == 120
+  assert offset_of@[UvStream]("shutdown_req") == 128
+  assert offset_of@[UvStream]("connection_cb") == 232
+
+  assert size_of@[UvTcp]() == 264
+  assert size_of@[UvPipe]() == 280
+  assert offset_of@[UvPipe]("ipc") == 264
+  assert offset_of@[UvPipe]("pipe_fname") == 272
+
+  assert size_of@[UvUdp]() == 224
+  assert offset_of@[UvUdp]("send_queue_size") == 96
+  assert offset_of@[UvUdp]("send_queue_count") == 104
+  assert offset_of@[UvUdp]("alloc_cb") == 112
+  assert offset_of@[UvUdp]("recv_cb") == 120
+
+  assert size_of@[UvPoll]() == 168
+  assert offset_of@[UvPoll]("poll_cb") == 96
+
+  assert size_of@[UvConnect]() == 96
+  assert offset_of@[UvConnect]("cb") == 64
+  assert offset_of@[UvConnect]("handle") == 72
+
+  assert size_of@[UvWrite]() == 192
+  assert offset_of@[UvWrite]("cb") == 64
+  assert offset_of@[UvWrite]("send_handle") == 72
+  assert offset_of@[UvWrite]("handle") == 80
+
+  assert size_of@[UvShutdown]() == 80
+  assert offset_of@[UvShutdown]("handle") == 64
+  assert offset_of@[UvShutdown]("cb") == 72
+
+  assert size_of@[UvUdpSend]() == 320
+  assert offset_of@[UvUdpSend]("handle") == 64
+  assert offset_of@[UvUdpSend]("cb") == 72
+
+  assert size_of@[SockAddrIn]() == 16
+  assert size_of@[SockAddrIn6]() == 28
+  assert size_of@[SockAddrUn]() == 106
+  assert offset_of@[SockAddrUn]("sun_path") == 2
+
+  assert size_of@[UvSignal]() == 152
+  assert offset_of@[UvSignal]("signal_cb") == 96
+  assert offset_of@[UvSignal]("signum") == 104
+
+  assert size_of@[UvProcess]() == 136
+  assert offset_of@[UvProcess]("exit_cb") == 96
+  assert offset_of@[UvProcess]("pid") == 104
+
+  assert size_of@[UvProcessOptions]() == 64
+  assert offset_of@[UvProcessOptions]("stdio") == 48
+  assert size_of@[UvStdioContainer]() == 16
+
+  assert size_of@[UvTty]() == 344
+
+  assert size_of@[UvStat]() == 160
+  assert size_of@[UvFs]() == 440
+  assert offset_of@[UvFs]("fs_type") == 64
+  assert offset_of@[UvFs]("loop_ptr") == 72
+  assert offset_of@[UvFs]("cb") == 80
+  assert offset_of@[UvFs]("result") == 88
+  assert offset_of@[UvFs]("ptr") == 96
+  assert offset_of@[UvFs]("path") == 104
+  assert offset_of@[UvFs]("statbuf") == 112
+
+  assert size_of@[UvGetAddrInfo]() == 160
+  assert offset_of@[UvGetAddrInfo]("loop_ptr") == 64
+  assert offset_of@[UvGetAddrInfo]("cb") == 112
+  assert offset_of@[UvGetAddrInfo]("addrinfo") == 144
+
+  assert size_of@[UvGetNameInfo]() == 1320
+  assert offset_of@[UvGetNameInfo]("loop_ptr") == 64
+  assert offset_of@[UvGetNameInfo]("getnameinfo_cb") == 112
+  assert offset_of@[UvGetNameInfo]("host") == 252
+  assert offset_of@[UvGetNameInfo]("service") == 1277
+}

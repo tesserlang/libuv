@@ -1,0 +1,1489 @@
+/// Phase 3 quarantined stock `<uv.h>` C ABI for Signals, Processes, Filesystem, DNS, and TTY.
+/// Manifest budget: `allow_effects = ["Unsafe"]`, `allow_unsafe = true`, `allow_extern = []`.
+mod uv.sys_ext_abi
+
+use std.ffi.{
+  CChar,
+  CInt,
+  CSize,
+  CSSize,
+  CUInt,
+  CVoid,
+  Ptr,
+  borrow_mut_scoped,
+  borrow_scoped,
+  from_raw,
+  into_raw,
+}
+use uv.c_types.{
+  LoopBox,
+  UvBuf,
+  UvFs,
+  UvGetAddrInfo,
+  UvGetNameInfo,
+  UvHandle,
+  UvLoop,
+  UvProcess,
+  UvProcessOptions,
+  UvSignal,
+  UvStat,
+  UvStdioContainer,
+  UvStream,
+  UvTimespec,
+  UvTty,
+  handle_id_of,
+  init_base_handle,
+  loop_box_ptr,
+  sync_loop_fields,
+}
+use uv.core.io_state.{
+  DoneReq,
+  decode_wait_status,
+  io_add_proc,
+  io_add_signal,
+  io_alloc_stream,
+  io_push_done,
+  io_remove_proc_by_slot,
+  io_remove_signal,
+  io_snapshot_signals,
+  io_take_proc_by_pid,
+  translate_eai_error,
+}
+use uv.core.loop_state.{
+  handle_flags,
+  handle_get_aux,
+  handle_is_closing,
+  handle_set_aux,
+  handle_start_active,
+  handle_stop_active,
+  loop_init_handle,
+}
+use uv.core.types.{
+  HandleId,
+  STREAM_READABLE,
+  STREAM_WRITABLE,
+  UV_EBADF,
+  UV_EEXIST,
+  UV_EINVAL,
+  UV_ENOBUFS,
+  UV_ENOENT,
+  UV_FILE,
+  UV_FS,
+  UV_FS_ACCESS,
+  UV_FS_CHMOD,
+  UV_FS_CLOSE,
+  UV_FS_COPYFILE,
+  UV_FS_FCHMOD,
+  UV_FS_FDATASYNC,
+  UV_FS_FSTAT,
+  UV_FS_FSYNC,
+  UV_FS_FTRUNCATE,
+  UV_FS_LINK,
+  UV_FS_LSTAT,
+  UV_FS_MKDIR,
+  UV_FS_OPEN,
+  UV_FS_READ,
+  UV_FS_READLINK,
+  UV_FS_REALPATH,
+  UV_FS_RENAME,
+  UV_FS_RMDIR,
+  UV_FS_STAT,
+  UV_FS_SYMLINK,
+  UV_FS_UNLINK,
+  UV_FS_WRITE,
+  UV_GETADDRINFO,
+  UV_GETNAMEINFO,
+  UV_NAMED_PIPE,
+  UV_PROCESS,
+  UV_SIGNAL,
+  UV_TCP,
+  UV_TTY,
+  UV_UDP,
+  UV_UNKNOWN_HANDLE,
+}
+use uv.sys_abi.{
+  AF_INET,
+  AF_INET6,
+  AF_UNIX,
+  DarwinStat,
+  SOCK_DGRAM,
+  SOCK_STREAM,
+  Timespec,
+  sys_access,
+  sys_chdir,
+  sys_chmod,
+  sys_close_fd,
+  sys_environ,
+  sys_fchmod,
+  sys_freeaddrinfo,
+  sys_fstat,
+  sys_fsync,
+  sys_ftruncate,
+  sys_getaddrinfo,
+  sys_getcwd,
+  sys_getenv,
+  sys_getnameinfo,
+  sys_getpid,
+  sys_getppid,
+  sys_isatty,
+  sys_kill,
+  sys_kqueue_add_signal,
+  sys_kqueue_del_signal,
+  sys_kqueue_watch_proc,
+  sys_link,
+  sys_lstat,
+  sys_mkdir,
+  sys_open,
+  sys_pipe_pair,
+  sys_posix_spawnp,
+  sys_pread_raw,
+  sys_prepare_socket,
+  sys_pwrite_raw,
+  sys_readlink,
+  sys_realpath,
+  sys_rename,
+  sys_rmdir,
+  sys_set_nonblock,
+  sys_spawn_fa_chdir,
+  sys_spawn_fa_close,
+  sys_spawn_fa_destroy,
+  sys_spawn_fa_dup2,
+  sys_spawn_fa_init,
+  sys_spawn_fa_open_devnull,
+  sys_stat,
+  sys_symlink,
+  sys_tty_winsize,
+  sys_unlink_rc,
+  sys_waitpid_nohang,
+}
+
+pub let REQ_KIND_FS: I32 = 5i32
+pub let REQ_KIND_GETADDRINFO: I32 = 6i32
+pub let REQ_KIND_GETNAMEINFO: I32 = 7i32
+pub let REQ_KIND_PROC_EXIT: I32 = 8i32
+
+type FsOwnedBuf = {
+  pub bytes: Vec[U8],
+}
+
+fn empty_darwin_stat() -> DarwinStat = DarwinStat {
+  st_dev: 0i32,
+  st_mode: 0u16,
+  st_nlink: 0u16,
+  st_ino: 0u64,
+  st_uid: 0u32,
+  st_gid: 0u32,
+  st_rdev: 0i32,
+  _pad0: 0u32,
+  st_atim: Timespec { tv_sec: 0i64, tv_nsec: 0i64 },
+  st_mtim: Timespec { tv_sec: 0i64, tv_nsec: 0i64 },
+  st_ctim: Timespec { tv_sec: 0i64, tv_nsec: 0i64 },
+  st_birthtim: Timespec { tv_sec: 0i64, tv_nsec: 0i64 },
+  st_size: 0i64,
+  st_blocks: 0i64,
+  st_blksize: 0i32,
+  st_flags: 0u32,
+  st_gen: 0u32,
+  st_lspare: 0i32,
+  st_qspare: [0i64; 2],
+}
+
+fn copy_darwin_stat_to_uv(src: rd DarwinStat) -> UvStat = UvStat {
+  st_dev: src.st_dev.to_u64(),
+  st_mode: src.st_mode.to_u64(),
+  st_nlink: src.st_nlink.to_u64(),
+  st_uid: src.st_uid.to_u64(),
+  st_gid: src.st_gid.to_u64(),
+  st_rdev: src.st_rdev.to_u64(),
+  st_ino: src.st_ino,
+  st_size: src.st_size.to_u64(),
+  st_blksize: src.st_blksize.to_u64(),
+  st_blocks: src.st_blocks.to_u64(),
+  st_flags: src.st_flags.to_u64(),
+  st_gen: src.st_gen.to_u64(),
+  st_atim: UvTimespec { tv_sec: src.st_atim.tv_sec, tv_nsec: src.st_atim.tv_nsec },
+  st_mtim: UvTimespec { tv_sec: src.st_mtim.tv_sec, tv_nsec: src.st_mtim.tv_nsec },
+  st_ctim: UvTimespec { tv_sec: src.st_ctim.tv_sec, tv_nsec: src.st_ctim.tv_nsec },
+  st_birthtim: UvTimespec { tv_sec: src.st_birthtim.tv_sec, tv_nsec: src.st_birthtim.tv_nsec },
+}
+
+fn cstr_len_ext(p: Ptr[CChar], max_len: Int) -> Int {
+  let mut i = 0
+  while i < max_len {
+    if unsafe { p.byte_offset(i).read() } == 0i8 { return i }
+    i += 1
+  }
+  max_len
+}
+
+fn init_fs_req(
+  lp_ptr: Ptr[mut UvLoop],
+  req_ptr: Ptr[mut UvFs],
+  fs_type: I32,
+  cb: imm Option[extern "C" fn(Ptr[mut UvFs]) -> Unit],
+  path_opt: imm Option[Ptr[CChar]],
+) {
+  let scoped r = unsafe { borrow_mut_scoped(req_ptr) }
+  r.base.req_type = UV_FS.to_i32()
+  r.fs_type = fs_type
+  r.loop_ptr = Some(lp_ptr)
+  r.cb = cb
+  r.result = 0i64
+  r.ptr = None
+  r.path = path_opt
+  r._fs_tail[0] = 0u64 // owned heap buf ptr (freed in uv_fs_req_cleanup)
+}
+
+fn finish_fs_req(
+  lp_ptr: Ptr[mut UvLoop],
+  req_ptr: Ptr[mut UvFs],
+  cb_is_some: Bool,
+  result: I64,
+) -> CInt {
+  {
+    let scoped r = unsafe { borrow_mut_scoped(req_ptr) }
+    r.result = result
+  }
+  if cb_is_some {
+    let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+    let Some(bptr) = loop_box_ptr(lp) else { return result.to_i32() }
+    let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+    lb.core.active_reqs = lb.core.active_reqs.wrapping_add(1)
+    io_push_done(lb.core.io, req_ptr.addr(), -1, 0, REQ_KIND_FS, result.to_i32())
+    sync_loop_fields(lp, lb)
+    return 0i32
+  }
+  result.to_i32()
+}
+
+// --- Phase 3 Event & Completion Dispatch Hooks ---
+
+/// Delivers Phase 3 async request callbacks (`REQ_KIND_FS`, `GETADDRINFO`, `GETNAMEINFO`, `PROC_EXIT`).
+pub fn dispatch_ext_done_req(lp_ptr: Ptr[mut UvLoop], bptr: Ptr[mut LoopBox], done: rd DoneReq) {
+  if done.req_kind == REQ_KIND_FS {
+    match unsafe { Ptr.from_addr@[UvFs](done.req_addr) } {
+      Some(rp) => {
+        let cb = {
+          let scoped r = unsafe { borrow_scoped(rp.as_const()) }
+          r.cb
+        }
+        match cb {
+          Some(f) => unsafe { f(rp) }
+          None => {}
+        }
+      }
+      None => {}
+    }
+  } else if done.req_kind == REQ_KIND_GETADDRINFO {
+    match unsafe { Ptr.from_addr@[UvGetAddrInfo](done.req_addr) } {
+      Some(gp) => {
+        let cb = {
+          let scoped g = unsafe { borrow_scoped(gp.as_const()) }
+          g.cb
+        }
+        let ai = {
+          let scoped g = unsafe { borrow_scoped(gp.as_const()) }
+          match g.addrinfo { Some(p) => Some(p), None => None }
+        }
+        match cb {
+          Some(f) => unsafe { f(gp, done.status, ai) }
+          None => {}
+        }
+      }
+      None => {}
+    }
+  } else if done.req_kind == REQ_KIND_GETNAMEINFO {
+    match unsafe { Ptr.from_addr@[UvGetNameInfo](done.req_addr) } {
+      Some(gp) => {
+        let cb = {
+          let scoped g = unsafe { borrow_scoped(gp.as_const()) }
+          g.getnameinfo_cb
+        }
+        let host_p = unsafe { gp.byte_offset(252).cast@[CChar]() }.as_const()
+        let serv_p = unsafe { gp.byte_offset(1277).cast@[CChar]() }.as_const()
+        match cb {
+          Some(f) => unsafe { f(gp, done.status, host_p, serv_p) }
+          None => {}
+        }
+      }
+      None => {}
+    }
+  } else if done.req_kind == REQ_KIND_PROC_EXIT {
+    match unsafe { Ptr.from_addr@[UvProcess](done.req_addr) } {
+      Some(pp) => {
+        let (exit_st, term_sig) = decode_wait_status(done.status)
+        let id = HandleId { idx: done.handle_slot_idx.to_int(), gen: done.handle_slot_gen.to_int() }
+        {
+          let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+          let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+          handle_stop_active(lb.core, id)
+          let scoped p = unsafe { borrow_mut_scoped(pp) }
+          p.base.flags = handle_flags(lb.core, id)
+          sync_loop_fields(lp, lb)
+        }
+        let cb = {
+          let scoped p = unsafe { borrow_scoped(pp.as_const()) }
+          p.exit_cb
+        }
+        match cb {
+          Some(f) => unsafe { f(pp, exit_st, term_sig) }
+          None => {}
+        }
+      }
+      None => {}
+    }
+  }
+}
+
+/// Dispatches an `EVFILT_SIGNAL` readiness event for `signum`.
+pub fn dispatch_signal_event(lp_ptr: Ptr[mut UvLoop], bptr: Ptr[mut LoopBox], signum: I32) {
+  let watches = {
+    let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+    io_snapshot_signals(lb.core.io, signum)
+  }
+  let mut i = 0
+  while i < watches.len {
+    let w = watches[i]
+    let id = HandleId { idx: w.slot_idx.to_int(), gen: w.slot_gen.to_int() }
+    if w.oneshot {
+      let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+      let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+      let (rem_sig, rem_cnt) = io_remove_signal(lb.core.io, id.idx, id.gen)
+      if rem_sig > 0i32 and rem_cnt == 0 {
+        sys_kqueue_del_signal(lp.kq_fd, rem_sig)
+      }
+      handle_stop_active(lb.core, id)
+      sync_loop_fields(lp, lb)
+    }
+    match unsafe { Ptr.from_addr@[UvSignal](w.c_handle_addr) } {
+      Some(sp) => {
+        if w.oneshot {
+          let scoped s = unsafe { borrow_mut_scoped(sp) }
+          let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+          s.base.flags = handle_flags(lb.core, id)
+          s.signum = 0i32
+        }
+        let cb = {
+          let scoped s = unsafe { borrow_scoped(sp.as_const()) }
+          s.signal_cb
+        }
+        match cb {
+          Some(f) => unsafe { f(sp, signum) }
+          None => {}
+        }
+      }
+      None => {}
+    }
+    i += 1
+  }
+}
+
+/// Dispatches an `EVFILT_PROC` (`NOTE_EXIT`) event for exited child `pid`.
+pub fn dispatch_proc_exit_event(lp_ptr: Ptr[mut UvLoop], bptr: Ptr[mut LoopBox], pid: I32) {
+  let w_opt = {
+    let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+    io_take_proc_by_pid(lb.core.io, pid)
+  }
+  let Some(w) = w_opt else { return }
+  let (reaped, raw_status) = sys_waitpid_nohang(pid)
+  let wstatus = if reaped == pid { raw_status } else { 0i32 }
+  let (exit_st, term_sig) = decode_wait_status(wstatus)
+  let id = HandleId { idx: w.slot_idx.to_int(), gen: w.slot_gen.to_int() }
+  {
+    let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+    let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+    handle_stop_active(lb.core, id)
+    sync_loop_fields(lp, lb)
+  }
+  match unsafe { Ptr.from_addr@[UvProcess](w.c_handle_addr) } {
+    Some(pp) => {
+      {
+        let scoped p = unsafe { borrow_mut_scoped(pp) }
+        let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+        p.base.flags = handle_flags(lb.core, id)
+      }
+      let cb = {
+        let scoped p = unsafe { borrow_scoped(pp.as_const()) }
+        p.exit_cb
+      }
+      match cb {
+        Some(f) => unsafe { f(pp, exit_st, term_sig) }
+        None => {}
+      }
+    }
+    None => {}
+  }
+}
+
+/// Cleans up signal or process watcher state when `uv_close` is called.
+pub fn close_ext_handle(lp_ptr: Ptr[mut UvLoop], bptr: Ptr[mut LoopBox], id: HandleId, kind: Int) {
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  if kind == UV_SIGNAL {
+    let (rem_sig, rem_cnt) = io_remove_signal(lb.core.io, id.idx, id.gen)
+    if rem_sig > 0i32 and rem_cnt == 0 {
+      sys_kqueue_del_signal(lp.kq_fd, rem_sig)
+    }
+  } else if kind == UV_PROCESS {
+    io_remove_proc_by_slot(lb.core.io, id.idx, id.gen)
+  }
+  sync_loop_fields(lp, lb)
+}
+
+// --- Signal Exports (`uv_signal_*`) ---
+
+pub export "C" fn uv_signal_init(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  handle_opt: Option[Ptr[mut UvSignal]],
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(sp) = handle_opt else { return UV_EINVAL.to_i32() }
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let Some(bptr) = loop_box_ptr(lp) else { return UV_EINVAL.to_i32() }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  let id = loop_init_handle(lb.core, UV_SIGNAL, sp.addr())
+  let scoped s = unsafe { borrow_mut_scoped(sp) }
+  init_base_handle(lp_ptr, s.base, UV_SIGNAL, id)
+  s.signal_cb = None
+  s.signum = 0i32
+  sync_loop_fields(lp, lb)
+  0i32
+}
+
+fn signal_start_impl(
+  handle_opt: Option[Ptr[mut UvSignal]],
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvSignal], CInt) -> Unit],
+  signum: CInt,
+  oneshot: Bool,
+) -> CInt {
+  let Some(sp) = handle_opt else { return UV_EINVAL.to_i32() }
+  if cb_opt.is_none() or signum <= 0i32 or signum >= 32i32 { return UV_EINVAL.to_i32() }
+  let lp_ptr = {
+    let scoped s = unsafe { borrow_scoped(sp.as_const()) }
+    let Some(lp) = s.base.loop_ptr else { return UV_EINVAL.to_i32() }
+    lp
+  }
+  let id = {
+    let scoped s = unsafe { borrow_scoped(sp.as_const()) }
+    let Some(hid) = handle_id_of(s.base) else { return UV_EINVAL.to_i32() }
+    hid
+  }
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let Some(bptr) = loop_box_ptr(lp) else { return UV_EINVAL.to_i32() }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  if handle_is_closing(lb.core, id) { return UV_EINVAL.to_i32() }
+
+  // If already watching another signal, remove previous watch first
+  let (old_sig, old_rem) = io_remove_signal(lb.core.io, id.idx, id.gen)
+  if old_sig > 0i32 and old_rem == 0 {
+    sys_kqueue_del_signal(lp.kq_fd, old_sig)
+  }
+
+  let prev = io_add_signal(lb.core.io, id.idx, id.gen, signum, oneshot, sp.addr())
+  if prev == 0 {
+    let rc = sys_kqueue_add_signal(lp.kq_fd, signum)
+    if rc != 0i32 {
+      let _ = io_remove_signal(lb.core.io, id.idx, id.gen)
+      return rc
+    }
+  }
+  handle_start_active(lb.core, id)
+  {
+    let scoped s = unsafe { borrow_mut_scoped(sp) }
+    s.signal_cb = cb_opt
+    s.signum = signum
+    s.base.flags = handle_flags(lb.core, id)
+  }
+  sync_loop_fields(lp, lb)
+  0i32
+}
+
+pub export "C" fn uv_signal_start(
+  handle_opt: Option[Ptr[mut UvSignal]],
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvSignal], CInt) -> Unit],
+  signum: CInt,
+) -> CInt = signal_start_impl(handle_opt, cb_opt, signum, false)
+
+pub export "C" fn uv_signal_start_oneshot(
+  handle_opt: Option[Ptr[mut UvSignal]],
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvSignal], CInt) -> Unit],
+  signum: CInt,
+) -> CInt = signal_start_impl(handle_opt, cb_opt, signum, true)
+
+pub export "C" fn uv_signal_stop(handle_opt: Option[Ptr[mut UvSignal]]) -> CInt {
+  let Some(sp) = handle_opt else { return UV_EINVAL.to_i32() }
+  let lp_ptr = {
+    let scoped s = unsafe { borrow_scoped(sp.as_const()) }
+    let Some(lp) = s.base.loop_ptr else { return 0i32 }
+    lp
+  }
+  let id = {
+    let scoped s = unsafe { borrow_scoped(sp.as_const()) }
+    let Some(hid) = handle_id_of(s.base) else { return 0i32 }
+    hid
+  }
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let Some(bptr) = loop_box_ptr(lp) else { return 0i32 }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  let (rem_sig, rem_cnt) = io_remove_signal(lb.core.io, id.idx, id.gen)
+  if rem_sig > 0i32 and rem_cnt == 0 {
+    sys_kqueue_del_signal(lp.kq_fd, rem_sig)
+  }
+  handle_stop_active(lb.core, id)
+  {
+    let scoped s = unsafe { borrow_mut_scoped(sp) }
+    s.signum = 0i32
+    s.base.flags = handle_flags(lb.core, id)
+  }
+  sync_loop_fields(lp, lb)
+  0i32
+}
+
+// --- Process Exports (`uv_spawn`, `uv_process_kill`, `uv_kill`, `uv_os_getpid`) ---
+
+pub export "C" fn uv_os_getpid() -> CInt = sys_getpid()
+pub export "C" fn uv_os_getppid() -> CInt = sys_getppid()
+pub export "C" fn uv_disable_stdio_inheritance() {}
+
+pub export "C" fn uv_kill(pid: CInt, signum: CInt) -> CInt = sys_kill(pid, signum)
+
+pub export "C" fn uv_process_kill(handle_opt: Option[Ptr[mut UvProcess]], signum: CInt) -> CInt {
+  let Some(pp) = handle_opt else { return UV_EINVAL.to_i32() }
+  let pid = {
+    let scoped p = unsafe { borrow_scoped(pp.as_const()) }
+    p.pid
+  }
+  if pid <= 0i32 { return -3i32 } // UV_ESRCH
+  sys_kill(pid, signum)
+}
+
+pub export "C" fn uv_spawn(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  handle_opt: Option[Ptr[mut UvProcess]],
+  options_opt: Option[Ptr[UvProcessOptions]],
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(pp) = handle_opt else { return UV_EINVAL.to_i32() }
+  let Some(opts_ptr) = options_opt else { return UV_EINVAL.to_i32() }
+
+  let file_opt = {
+    let scoped o = unsafe { borrow_scoped(opts_ptr) }
+    match o.file { Some(p) => Some(p), None => None }
+  }
+  let args_opt = {
+    let scoped o = unsafe { borrow_scoped(opts_ptr) }
+    match o.args { Some(p) => Some(p), None => None }
+  }
+  let env_opt = {
+    let scoped o = unsafe { borrow_scoped(opts_ptr) }
+    match o.env { Some(p) => Some(p), None => None }
+  }
+  let cwd_opt = {
+    let scoped o = unsafe { borrow_scoped(opts_ptr) }
+    match o.cwd { Some(p) => Some(p), None => None }
+  }
+  let stdio_count = {
+    let scoped o = unsafe { borrow_scoped(opts_ptr) }
+    o.stdio_count.to_int()
+  }
+  let stdio_ptr_opt = {
+    let scoped o = unsafe { borrow_scoped(opts_ptr) }
+    match o.stdio { Some(p) => Some(p), None => None }
+  }
+
+  let Some(file_p) = file_opt else { return UV_EINVAL.to_i32() }
+  let Some(argv_p) = args_opt else { return UV_EINVAL.to_i32() }
+
+  let fa: mut [U64; 1] = [0u64]
+  let fa_rc = sys_spawn_fa_init(fa.as_mut_ptr())
+  if fa_rc != 0i32 { return fa_rc }
+
+  match cwd_opt {
+    Some(cwd_p) => {
+      let _ = sys_spawn_fa_chdir(fa.as_mut_ptr(), cwd_p)
+    }
+    None => {}
+  }
+
+  // Track created pipe ends so parent closes child-side fds after posix_spawnp
+  let child_fds_to_close: mut Vec[CInt] = []
+  let parent_fds_on_err: mut Vec[CInt] = []
+
+  match stdio_ptr_opt {
+    Some(sarr) => {
+      let mut i = 0
+      while i < stdio_count {
+        let sc = unsafe { sarr.offset(i).read() }
+        let fl = sc.flags.to_int()
+        let base_mode = fl & 0x07
+        if base_mode == 0 {
+          // UV_IGNORE -> /dev/null
+          let oflg = if i == 0 { 0i32 } else { 1i32 }
+          let _ = sys_spawn_fa_open_devnull(fa.as_mut_ptr(), i.to_i32(), oflg)
+        } else if base_mode == 2 {
+          // UV_INHERIT_FD
+          let src_fd = sc.data.to_i32()
+          if src_fd >= 0i32 {
+            let _ = sys_spawn_fa_dup2(fa.as_mut_ptr(), src_fd, i.to_i32())
+          }
+        } else if base_mode == 4 {
+          // UV_INHERIT_STREAM
+          match unsafe { Ptr.from_addr@[UvStream](sc.data) } {
+            Some(st_p) => {
+              let sid = {
+                let scoped st = unsafe { borrow_scoped(st_p.as_const()) }
+                handle_id_of(st.base)
+              }
+              match sid {
+                Some(hid) => {
+                  let sfd = {
+                    let scoped lp = unsafe { borrow_scoped(lp_ptr.as_const()) }
+                    let Some(bp) = loop_box_ptr(lp) else { return UV_EINVAL.to_i32() }
+                    let scoped lb = unsafe { borrow_scoped(bp.as_const()) }
+                    let sidx = handle_get_aux(lb.core, hid).to_int()
+                    if sidx >= 0 and sidx < lb.core.io.streams.len {
+                      lb.core.io.streams[sidx].fd + 0i32
+                    } else {
+                      -1i32
+                    }
+                  }
+                  if sfd >= 0i32 {
+                    let _ = sys_spawn_fa_dup2(fa.as_mut_ptr(), sfd, i.to_i32())
+                  }
+                }
+                None => {}
+              }
+            }
+            None => {}
+          }
+        } else if base_mode == 1 {
+          // UV_CREATE_PIPE: create OS pipe pair, wire child end to fd i and parent end to caller's uv_pipe_t
+          let (prc, rfd, wfd) = sys_pipe_pair(0i32, 0i32)
+          if prc != 0i32 {
+            sys_spawn_fa_destroy(fa.as_mut_ptr())
+            return prc
+          }
+          // UV_READABLE_PIPE (16) means child reads (rfd), parent writes (wfd)
+          let child_reads = (fl & 16) != 0
+          let (child_fd, parent_fd) = if child_reads { (rfd, wfd) } else { (wfd, rfd) }
+          let _ = sys_set_nonblock(parent_fd, true)
+          let _ = sys_spawn_fa_dup2(fa.as_mut_ptr(), child_fd, i.to_i32())
+          let _ = sys_spawn_fa_close(fa.as_mut_ptr(), parent_fd)
+          let _ = sys_spawn_fa_close(fa.as_mut_ptr(), child_fd)
+          child_fds_to_close.push(child_fd)
+          parent_fds_on_err.push(parent_fd)
+          match unsafe { Ptr.from_addr@[UvStream](sc.data) } {
+            Some(st_p) => {
+              let sid = {
+                let scoped st = unsafe { borrow_scoped(st_p.as_const()) }
+                handle_id_of(st.base)
+              }
+              match sid {
+                Some(hid) => {
+                  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+                  let Some(bp) = loop_box_ptr(lp) else { return UV_EINVAL.to_i32() }
+                  let scoped lb = unsafe { borrow_mut_scoped(bp) }
+                  let sidx = handle_get_aux(lb.core, hid).to_int()
+                  if sidx >= 0 and sidx < lb.core.io.streams.len {
+                    lb.core.io.streams[sidx].fd = parent_fd
+                    lb.core.io.streams[sidx].flags = if child_reads { STREAM_WRITABLE } else { STREAM_READABLE }
+                  }
+                }
+                None => {}
+              }
+            }
+            None => {}
+          }
+        }
+        i += 1
+      }
+    }
+    None => {}
+  }
+
+  let eff_env = match env_opt {
+    Some(e) => Some(e),
+    None => sys_environ(),
+  }
+  let pid_buf: mut [CInt; 1] = [0i32]
+  let sp_rc = sys_posix_spawnp(pid_buf.as_mut_ptr(), file_p, Some(fa.as_ptr()), argv_p, eff_env)
+  sys_spawn_fa_destroy(fa.as_mut_ptr())
+
+  let mut ci = 0
+  while ci < child_fds_to_close.len {
+    sys_close_fd(child_fds_to_close[ci])
+    ci += 1
+  }
+  if sp_rc != 0i32 {
+    let mut pi = 0
+    while pi < parent_fds_on_err.len {
+      sys_close_fd(parent_fds_on_err[pi])
+      pi += 1
+    }
+    return sp_rc
+  }
+
+  let pid = pid_buf[0]
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let Some(bptr) = loop_box_ptr(lp) else { return UV_EINVAL.to_i32() }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  let id = loop_init_handle(lb.core, UV_PROCESS, pp.addr())
+  handle_start_active(lb.core, id)
+  {
+    let scoped p = unsafe { borrow_mut_scoped(pp) }
+    let scoped o = unsafe { borrow_scoped(opts_ptr) }
+    init_base_handle(lp_ptr, p.base, UV_PROCESS, id)
+    p.exit_cb = match o.exit_cb { Some(f) => Some(f), None => None }
+    p.pid = pid
+    p.base.flags = handle_flags(lb.core, id)
+  }
+
+  // Register Darwin EVFILT_PROC NOTE_EXIT on kqueue; if child already exited (ESRCH), reap now
+  let wrc = sys_kqueue_watch_proc(lp.kq_fd, pid)
+  if wrc == 0i32 {
+    io_add_proc(lb.core.io, id.idx, id.gen, pid, pp.addr())
+  } else {
+    let (reaped, raw_st) = sys_waitpid_nohang(pid)
+    let st = if reaped == pid { raw_st } else { 0i32 }
+    lb.core.active_reqs = lb.core.active_reqs.wrapping_add(1)
+    io_push_done(lb.core.io, pp.addr(), id.idx, id.gen, REQ_KIND_PROC_EXIT, st)
+  }
+  sync_loop_fields(lp, lb)
+  0i32
+}
+
+// --- Filesystem Exports (`uv_fs_*`, `uv_cwd`, `uv_chdir`, `uv_os_tmpdir`, `uv_os_homedir`) ---
+
+pub export "C" fn uv_fs_get_type(req_opt: Option[Ptr[UvFs]]) -> CInt {
+  let Some(rp) = req_opt else { return -1i32 }
+  let scoped r = unsafe { borrow_scoped(rp) }
+  r.fs_type
+}
+
+pub export "C" fn uv_fs_get_result(req_opt: Option[Ptr[UvFs]]) -> CSSize {
+  let Some(rp) = req_opt else { return 0i64 }
+  let scoped r = unsafe { borrow_scoped(rp) }
+  r.result
+}
+
+pub export "C" fn uv_fs_get_ptr(req_opt: Option[Ptr[UvFs]]) -> Option[Ptr[mut CVoid]] {
+  let Some(rp) = req_opt else { return None }
+  let scoped r = unsafe { borrow_scoped(rp) }
+  match r.ptr { Some(p) => Some(p), None => None }
+}
+
+pub export "C" fn uv_fs_get_path(req_opt: Option[Ptr[UvFs]]) -> Option[Ptr[CChar]] {
+  let Some(rp) = req_opt else { return None }
+  let scoped r = unsafe { borrow_scoped(rp) }
+  match r.path { Some(p) => Some(p), None => None }
+}
+
+pub export "C" fn uv_fs_get_statbuf(req_opt: Option[Ptr[mut UvFs]]) -> Option[Ptr[mut UvStat]] {
+  let Some(rp) = req_opt else { return None }
+  Some(unsafe { rp.byte_offset(112).cast@[UvStat]() })
+}
+
+pub export "C" fn uv_fs_req_cleanup(req_opt: Option[Ptr[mut UvFs]]) {
+  let Some(rp) = req_opt else { return }
+  let owned_addr = {
+    let scoped r = unsafe { borrow_mut_scoped(rp) }
+    let a = r._fs_tail[0] | 0u64
+    r._fs_tail[0] = 0u64
+    r.ptr = None
+    a
+  }
+  if owned_addr != 0u64 {
+    match unsafe { Ptr.from_addr@[FsOwnedBuf](owned_addr) } {
+      Some(bp) => {
+        let _drop: FsOwnedBuf = unsafe { from_raw(bp) }
+      }
+      None => {}
+    }
+  }
+}
+
+pub export "C" fn uv_fs_open(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  req_opt: Option[Ptr[mut UvFs]],
+  path_opt: imm Option[Ptr[CChar]],
+  flags: CInt,
+  mode: CInt,
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvFs]) -> Unit],
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(rp) = req_opt else { return UV_EINVAL.to_i32() }
+  let Some(path) = path_opt else { return UV_EINVAL.to_i32() }
+  init_fs_req(lp_ptr, rp, UV_FS_OPEN, cb_opt, Some(path))
+  let rc = sys_open(path, flags, mode)
+  finish_fs_req(lp_ptr, rp, cb_opt.is_some(), rc.to_i64())
+}
+
+pub export "C" fn uv_fs_close(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  req_opt: Option[Ptr[mut UvFs]],
+  file: CInt,
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvFs]) -> Unit],
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(rp) = req_opt else { return UV_EINVAL.to_i32() }
+  init_fs_req(lp_ptr, rp, UV_FS_CLOSE, cb_opt, None)
+  let rc = if file < 0i32 { UV_EBADF.to_i32() } else {
+    sys_close_fd(file)
+    0i32
+  }
+  finish_fs_req(lp_ptr, rp, cb_opt.is_some(), rc.to_i64())
+}
+
+pub export "C" fn uv_fs_read(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  req_opt: Option[Ptr[mut UvFs]],
+  file: CInt,
+  bufs_opt: Option[Ptr[UvBuf]],
+  nbufs: CUInt,
+  offset: I64,
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvFs]) -> Unit],
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(rp) = req_opt else { return UV_EINVAL.to_i32() }
+  let Some(bufs) = bufs_opt else { return UV_EINVAL.to_i32() }
+  init_fs_req(lp_ptr, rp, UV_FS_READ, cb_opt, None)
+  let mut total = 0i64
+  let mut off = offset
+  let nb = nbufs.to_int()
+  let mut i = 0
+  while i < nb {
+    let b = unsafe { bufs.offset(i).read() }
+    if b.len > 0u64 {
+      let Some(base) = b.base else { return finish_fs_req(lp_ptr, rp, cb_opt.is_some(), -14i64) }
+      let n = sys_pread_raw(file, unsafe { base.cast@[U8]() }, b.len, off)
+      if n < 0i64 {
+        let res = if total > 0i64 { total } else { n }
+        return finish_fs_req(lp_ptr, rp, cb_opt.is_some(), res)
+      }
+      total += n
+      if off >= 0i64 { off += n }
+      if n.to_u64() < b.len { break }
+    }
+    i += 1
+  }
+  finish_fs_req(lp_ptr, rp, cb_opt.is_some(), total)
+}
+
+pub export "C" fn uv_fs_write(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  req_opt: Option[Ptr[mut UvFs]],
+  file: CInt,
+  bufs_opt: Option[Ptr[UvBuf]],
+  nbufs: CUInt,
+  offset: I64,
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvFs]) -> Unit],
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(rp) = req_opt else { return UV_EINVAL.to_i32() }
+  let Some(bufs) = bufs_opt else { return UV_EINVAL.to_i32() }
+  init_fs_req(lp_ptr, rp, UV_FS_WRITE, cb_opt, None)
+  let mut total = 0i64
+  let mut off = offset
+  let nb = nbufs.to_int()
+  let mut i = 0
+  while i < nb {
+    let b = unsafe { bufs.offset(i).read() }
+    if b.len > 0u64 {
+      let Some(base) = b.base else { return finish_fs_req(lp_ptr, rp, cb_opt.is_some(), -14i64) }
+      let n = sys_pwrite_raw(file, unsafe { base.as_const().cast@[U8]() }, b.len, off)
+      if n < 0i64 {
+        let res = if total > 0i64 { total } else { n }
+        return finish_fs_req(lp_ptr, rp, cb_opt.is_some(), res)
+      }
+      total += n
+      if off >= 0i64 { off += n }
+      if n.to_u64() < b.len { break }
+    }
+    i += 1
+  }
+  finish_fs_req(lp_ptr, rp, cb_opt.is_some(), total)
+}
+
+pub export "C" fn uv_fs_stat(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  req_opt: Option[Ptr[mut UvFs]],
+  path_opt: imm Option[Ptr[CChar]],
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvFs]) -> Unit],
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(rp) = req_opt else { return UV_EINVAL.to_i32() }
+  let Some(path) = path_opt else { return UV_EINVAL.to_i32() }
+  init_fs_req(lp_ptr, rp, UV_FS_STAT, cb_opt, Some(path))
+  let st: mut [DarwinStat; 1] = [empty_darwin_stat()]
+  let rc = sys_stat(path, st.as_mut_ptr())
+  if rc == 0i32 {
+    let scoped r = unsafe { borrow_mut_scoped(rp) }
+    r.statbuf = copy_darwin_stat_to_uv(st[0])
+    r.ptr = Some(unsafe { rp.byte_offset(112).cast@[CVoid]() })
+  }
+  finish_fs_req(lp_ptr, rp, cb_opt.is_some(), rc.to_i64())
+}
+
+pub export "C" fn uv_fs_lstat(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  req_opt: Option[Ptr[mut UvFs]],
+  path_opt: imm Option[Ptr[CChar]],
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvFs]) -> Unit],
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(rp) = req_opt else { return UV_EINVAL.to_i32() }
+  let Some(path) = path_opt else { return UV_EINVAL.to_i32() }
+  init_fs_req(lp_ptr, rp, UV_FS_LSTAT, cb_opt, Some(path))
+  let st: mut [DarwinStat; 1] = [empty_darwin_stat()]
+  let rc = sys_lstat(path, st.as_mut_ptr())
+  if rc == 0i32 {
+    let scoped r = unsafe { borrow_mut_scoped(rp) }
+    r.statbuf = copy_darwin_stat_to_uv(st[0])
+    r.ptr = Some(unsafe { rp.byte_offset(112).cast@[CVoid]() })
+  }
+  finish_fs_req(lp_ptr, rp, cb_opt.is_some(), rc.to_i64())
+}
+
+pub export "C" fn uv_fs_fstat(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  req_opt: Option[Ptr[mut UvFs]],
+  file: CInt,
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvFs]) -> Unit],
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(rp) = req_opt else { return UV_EINVAL.to_i32() }
+  init_fs_req(lp_ptr, rp, UV_FS_FSTAT, cb_opt, None)
+  let st: mut [DarwinStat; 1] = [empty_darwin_stat()]
+  let rc = sys_fstat(file, st.as_mut_ptr())
+  if rc == 0i32 {
+    let scoped r = unsafe { borrow_mut_scoped(rp) }
+    r.statbuf = copy_darwin_stat_to_uv(st[0])
+    r.ptr = Some(unsafe { rp.byte_offset(112).cast@[CVoid]() })
+  }
+  finish_fs_req(lp_ptr, rp, cb_opt.is_some(), rc.to_i64())
+}
+
+pub export "C" fn uv_fs_unlink(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  req_opt: Option[Ptr[mut UvFs]],
+  path_opt: imm Option[Ptr[CChar]],
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvFs]) -> Unit],
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(rp) = req_opt else { return UV_EINVAL.to_i32() }
+  let Some(path) = path_opt else { return UV_EINVAL.to_i32() }
+  init_fs_req(lp_ptr, rp, UV_FS_UNLINK, cb_opt, Some(path))
+  finish_fs_req(lp_ptr, rp, cb_opt.is_some(), sys_unlink_rc(path).to_i64())
+}
+
+pub export "C" fn uv_fs_mkdir(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  req_opt: Option[Ptr[mut UvFs]],
+  path_opt: imm Option[Ptr[CChar]],
+  mode: CInt,
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvFs]) -> Unit],
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(rp) = req_opt else { return UV_EINVAL.to_i32() }
+  let Some(path) = path_opt else { return UV_EINVAL.to_i32() }
+  init_fs_req(lp_ptr, rp, UV_FS_MKDIR, cb_opt, Some(path))
+  finish_fs_req(lp_ptr, rp, cb_opt.is_some(), sys_mkdir(path, mode).to_i64())
+}
+
+pub export "C" fn uv_fs_rmdir(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  req_opt: Option[Ptr[mut UvFs]],
+  path_opt: imm Option[Ptr[CChar]],
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvFs]) -> Unit],
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(rp) = req_opt else { return UV_EINVAL.to_i32() }
+  let Some(path) = path_opt else { return UV_EINVAL.to_i32() }
+  init_fs_req(lp_ptr, rp, UV_FS_RMDIR, cb_opt, Some(path))
+  finish_fs_req(lp_ptr, rp, cb_opt.is_some(), sys_rmdir(path).to_i64())
+}
+
+pub export "C" fn uv_fs_rename(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  req_opt: Option[Ptr[mut UvFs]],
+  path_opt: imm Option[Ptr[CChar]],
+  new_path_opt: imm Option[Ptr[CChar]],
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvFs]) -> Unit],
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(rp) = req_opt else { return UV_EINVAL.to_i32() }
+  let Some(p1) = path_opt else { return UV_EINVAL.to_i32() }
+  let Some(p2) = new_path_opt else { return UV_EINVAL.to_i32() }
+  init_fs_req(lp_ptr, rp, UV_FS_RENAME, cb_opt, Some(p1))
+  finish_fs_req(lp_ptr, rp, cb_opt.is_some(), sys_rename(p1, p2).to_i64())
+}
+
+pub export "C" fn uv_fs_fsync(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  req_opt: Option[Ptr[mut UvFs]],
+  file: CInt,
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvFs]) -> Unit],
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(rp) = req_opt else { return UV_EINVAL.to_i32() }
+  init_fs_req(lp_ptr, rp, UV_FS_FSYNC, cb_opt, None)
+  finish_fs_req(lp_ptr, rp, cb_opt.is_some(), sys_fsync(file).to_i64())
+}
+
+pub export "C" fn uv_fs_fdatasync(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  req_opt: Option[Ptr[mut UvFs]],
+  file: CInt,
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvFs]) -> Unit],
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(rp) = req_opt else { return UV_EINVAL.to_i32() }
+  init_fs_req(lp_ptr, rp, UV_FS_FDATASYNC, cb_opt, None)
+  finish_fs_req(lp_ptr, rp, cb_opt.is_some(), sys_fsync(file).to_i64())
+}
+
+pub export "C" fn uv_fs_ftruncate(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  req_opt: Option[Ptr[mut UvFs]],
+  file: CInt,
+  offset: I64,
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvFs]) -> Unit],
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(rp) = req_opt else { return UV_EINVAL.to_i32() }
+  init_fs_req(lp_ptr, rp, UV_FS_FTRUNCATE, cb_opt, None)
+  finish_fs_req(lp_ptr, rp, cb_opt.is_some(), sys_ftruncate(file, offset).to_i64())
+}
+
+pub export "C" fn uv_fs_access(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  req_opt: Option[Ptr[mut UvFs]],
+  path_opt: imm Option[Ptr[CChar]],
+  mode: CInt,
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvFs]) -> Unit],
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(rp) = req_opt else { return UV_EINVAL.to_i32() }
+  let Some(path) = path_opt else { return UV_EINVAL.to_i32() }
+  init_fs_req(lp_ptr, rp, UV_FS_ACCESS, cb_opt, Some(path))
+  finish_fs_req(lp_ptr, rp, cb_opt.is_some(), sys_access(path, mode).to_i64())
+}
+
+pub export "C" fn uv_fs_chmod(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  req_opt: Option[Ptr[mut UvFs]],
+  path_opt: imm Option[Ptr[CChar]],
+  mode: CInt,
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvFs]) -> Unit],
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(rp) = req_opt else { return UV_EINVAL.to_i32() }
+  let Some(path) = path_opt else { return UV_EINVAL.to_i32() }
+  init_fs_req(lp_ptr, rp, UV_FS_CHMOD, cb_opt, Some(path))
+  finish_fs_req(lp_ptr, rp, cb_opt.is_some(), sys_chmod(path, mode).to_i64())
+}
+
+pub export "C" fn uv_fs_fchmod(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  req_opt: Option[Ptr[mut UvFs]],
+  file: CInt,
+  mode: CInt,
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvFs]) -> Unit],
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(rp) = req_opt else { return UV_EINVAL.to_i32() }
+  init_fs_req(lp_ptr, rp, UV_FS_FCHMOD, cb_opt, None)
+  finish_fs_req(lp_ptr, rp, cb_opt.is_some(), sys_fchmod(file, mode).to_i64())
+}
+
+pub export "C" fn uv_fs_link(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  req_opt: Option[Ptr[mut UvFs]],
+  path_opt: imm Option[Ptr[CChar]],
+  new_path_opt: imm Option[Ptr[CChar]],
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvFs]) -> Unit],
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(rp) = req_opt else { return UV_EINVAL.to_i32() }
+  let Some(p1) = path_opt else { return UV_EINVAL.to_i32() }
+  let Some(p2) = new_path_opt else { return UV_EINVAL.to_i32() }
+  init_fs_req(lp_ptr, rp, UV_FS_LINK, cb_opt, Some(p1))
+  finish_fs_req(lp_ptr, rp, cb_opt.is_some(), sys_link(p1, p2).to_i64())
+}
+
+pub export "C" fn uv_fs_symlink(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  req_opt: Option[Ptr[mut UvFs]],
+  path_opt: imm Option[Ptr[CChar]],
+  new_path_opt: imm Option[Ptr[CChar]],
+  _flags: CInt,
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvFs]) -> Unit],
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(rp) = req_opt else { return UV_EINVAL.to_i32() }
+  let Some(p1) = path_opt else { return UV_EINVAL.to_i32() }
+  let Some(p2) = new_path_opt else { return UV_EINVAL.to_i32() }
+  init_fs_req(lp_ptr, rp, UV_FS_SYMLINK, cb_opt, Some(p1))
+  finish_fs_req(lp_ptr, rp, cb_opt.is_some(), sys_symlink(p1, p2).to_i64())
+}
+
+pub export "C" fn uv_fs_readlink(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  req_opt: Option[Ptr[mut UvFs]],
+  path_opt: imm Option[Ptr[CChar]],
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvFs]) -> Unit],
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(rp) = req_opt else { return UV_EINVAL.to_i32() }
+  let Some(path) = path_opt else { return UV_EINVAL.to_i32() }
+  init_fs_req(lp_ptr, rp, UV_FS_READLINK, cb_opt, Some(path))
+  let tmp: mut [CChar; 1024] = [0i8; 1024]
+  let n = sys_readlink(path, tmp.as_mut_ptr(), 1023u64)
+  if n < 0i64 {
+    return finish_fs_req(lp_ptr, rp, cb_opt.is_some(), n)
+  }
+  let n_int = n.to_int()
+  let vec: iso Vec[U8] = Vec.with_capacity(n_int + 1)
+  let mut i = 0
+  while i < n_int and i < 1023 {
+    vec.push(tmp[i].to_u8())
+    i += 1
+  }
+  vec.push(0u8)
+  let box_ptr = unsafe { into_raw(FsOwnedBuf { bytes: vec }) }
+  let data_ptr = {
+    let scoped b = unsafe { borrow_mut_scoped(box_ptr) }
+    unsafe { b.bytes.as_mut_ptr().cast@[CVoid]() }
+  }
+  {
+    let scoped r = unsafe { borrow_mut_scoped(rp) }
+    r.ptr = Some(data_ptr)
+    r._fs_tail[0] = box_ptr.addr()
+  }
+  finish_fs_req(lp_ptr, rp, cb_opt.is_some(), 0i64)
+}
+
+pub export "C" fn uv_fs_realpath(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  req_opt: Option[Ptr[mut UvFs]],
+  path_opt: imm Option[Ptr[CChar]],
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvFs]) -> Unit],
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(rp) = req_opt else { return UV_EINVAL.to_i32() }
+  let Some(path) = path_opt else { return UV_EINVAL.to_i32() }
+  init_fs_req(lp_ptr, rp, UV_FS_REALPATH, cb_opt, Some(path))
+  let tmp: mut [CChar; 1024] = [0i8; 1024]
+  let rc = sys_realpath(path, tmp.as_mut_ptr())
+  if rc != 0i32 {
+    return finish_fs_req(lp_ptr, rp, cb_opt.is_some(), rc.to_i64())
+  }
+  let slen = cstr_len_ext(tmp.as_ptr(), 1023)
+  let vec: iso Vec[U8] = Vec.with_capacity(slen + 1)
+  let mut i = 0
+  while i < slen and i < 1023 {
+    vec.push(tmp[i].to_u8())
+    i += 1
+  }
+  vec.push(0u8)
+  let box_ptr = unsafe { into_raw(FsOwnedBuf { bytes: vec }) }
+  let data_ptr = {
+    let scoped b = unsafe { borrow_mut_scoped(box_ptr) }
+    unsafe { b.bytes.as_mut_ptr().cast@[CVoid]() }
+  }
+  {
+    let scoped r = unsafe { borrow_mut_scoped(rp) }
+    r.ptr = Some(data_ptr)
+    r._fs_tail[0] = box_ptr.addr()
+  }
+  finish_fs_req(lp_ptr, rp, cb_opt.is_some(), 0i64)
+}
+
+pub export "C" fn uv_fs_copyfile(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  req_opt: Option[Ptr[mut UvFs]],
+  path_opt: imm Option[Ptr[CChar]],
+  new_path_opt: imm Option[Ptr[CChar]],
+  flags: CInt,
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvFs]) -> Unit],
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(rp) = req_opt else { return UV_EINVAL.to_i32() }
+  let Some(src_p) = path_opt else { return UV_EINVAL.to_i32() }
+  let Some(dst_p) = new_path_opt else { return UV_EINVAL.to_i32() }
+  init_fs_req(lp_ptr, rp, UV_FS_COPYFILE, cb_opt, Some(src_p))
+  let sfd = sys_open(src_p, 0i32, 0i32) // O_RDONLY
+  if sfd < 0i32 { return finish_fs_req(lp_ptr, rp, cb_opt.is_some(), sfd.to_i64()) }
+  let st: mut [DarwinStat; 1] = [empty_darwin_stat()]
+  let _ = sys_fstat(sfd, st.as_mut_ptr())
+  let mut oflg = 1i32 | 0x200i32 | 0x400i32 // O_WRONLY | O_CREAT | O_TRUNC
+  if (flags & 1i32) != 0i32 { oflg = oflg | 0x800i32 } // UV_FS_COPYFILE_EXCL -> O_EXCL
+  let mode = (st[0].st_mode & 0x01FFu16).to_i32()
+  let eff_mode = if mode == 0i32 { 0x1A4i32 } else { mode } // 0644
+  let dfd = sys_open(dst_p, oflg, eff_mode)
+  if dfd < 0i32 {
+    sys_close_fd(sfd)
+    return finish_fs_req(lp_ptr, rp, cb_opt.is_some(), dfd.to_i64())
+  }
+  let buf: mut [U8; 16384] = [0u8; 16384]
+  let mut err = 0i64
+  while true {
+    let nr = sys_pread_raw(sfd, buf.as_mut_ptr(), 16384u64, -1i64)
+    if nr == 0i64 { break }
+    if nr < 0i64 { err = nr; break }
+    let mut off = 0
+    let mut rem = nr.to_int()
+    while rem > 0 {
+      let nw = sys_pwrite_raw(dfd, unsafe { buf.as_ptr().byte_offset(off) }, rem.to_u64(), -1i64)
+      if nw < 0i64 { err = nw; break }
+      off += nw.to_int()
+      rem -= nw.to_int()
+    }
+    if err < 0i64 { break }
+  }
+  sys_close_fd(sfd)
+  sys_close_fd(dfd)
+  finish_fs_req(lp_ptr, rp, cb_opt.is_some(), err)
+}
+
+pub export "C" fn uv_cwd(buf_opt: Option[Ptr[mut CChar]], size_opt: Option[Ptr[mut CSize]]) -> CInt {
+  let Some(buf) = buf_opt else { return UV_EINVAL.to_i32() }
+  let Some(sz_p) = size_opt else { return UV_EINVAL.to_i32() }
+  let cap = unsafe { sz_p.read() }
+  if cap == 0u64 { return UV_EINVAL.to_i32() }
+  let tmp: mut [CChar; 1024] = [0i8; 1024]
+  let rc = sys_getcwd(tmp.as_mut_ptr(), 1024u64)
+  if rc != 0i32 { return rc }
+  let slen = cstr_len_ext(tmp.as_ptr(), 1023)
+  if cap <= slen.to_u64() {
+    unsafe { sz_p.write((slen + 1).to_u64()) }
+    return UV_ENOBUFS.to_i32()
+  }
+  let mut i = 0
+  while i <= slen and i < 1024 {
+    unsafe { buf.byte_offset(i).write(tmp[i]) }
+    i += 1
+  }
+  unsafe { sz_p.write(slen.to_u64()) }
+  0i32
+}
+
+pub export "C" fn uv_chdir(dir_opt: Option[Ptr[CChar]]) -> CInt {
+  let Some(dir) = dir_opt else { return UV_EINVAL.to_i32() }
+  sys_chdir(dir)
+}
+
+fn copy_cstr_to_caller(src: Ptr[CChar], buf: Ptr[mut CChar], sz_p: Ptr[mut CSize]) -> CInt {
+  let cap = unsafe { sz_p.read() }
+  if cap == 0u64 { return UV_EINVAL.to_i32() }
+  let slen = cstr_len_ext(src, 4096)
+  if cap <= slen.to_u64() {
+    unsafe { sz_p.write((slen + 1).to_u64()) }
+    return UV_ENOBUFS.to_i32()
+  }
+  let mut i = 0
+  while i <= slen {
+    let b = unsafe { src.byte_offset(i).read() }
+    unsafe { buf.byte_offset(i).write(b) }
+    i += 1
+  }
+  unsafe { sz_p.write(slen.to_u64()) }
+  0i32
+}
+
+pub export "C" fn uv_os_tmpdir(buf_opt: Option[Ptr[mut CChar]], size_opt: Option[Ptr[mut CSize]]) -> CInt {
+  let Some(buf) = buf_opt else { return UV_EINVAL.to_i32() }
+  let Some(sz_p) = size_opt else { return UV_EINVAL.to_i32() }
+  let src = match sys_getenv(c"TMPDIR") {
+    Some(p) => p,
+    None => c"/tmp",
+  }
+  let rc = copy_cstr_to_caller(src, buf, sz_p)
+  if rc == 0i32 {
+    let mut slen = unsafe { sz_p.read() }.to_int()
+    while slen > 1 and unsafe { buf.byte_offset(slen - 1).read() } == 47i8 {
+      slen -= 1
+      unsafe { buf.byte_offset(slen).write(0i8) }
+    }
+    unsafe { sz_p.write(slen.to_u64()) }
+  }
+  rc
+}
+
+pub export "C" fn uv_os_homedir(buf_opt: Option[Ptr[mut CChar]], size_opt: Option[Ptr[mut CSize]]) -> CInt {
+  let Some(buf) = buf_opt else { return UV_EINVAL.to_i32() }
+  let Some(sz_p) = size_opt else { return UV_EINVAL.to_i32() }
+  let Some(src) = sys_getenv(c"HOME") else { return UV_ENOENT.to_i32() }
+  copy_cstr_to_caller(src, buf, sz_p)
+}
+
+// --- DNS Exports (`uv_getaddrinfo`, `uv_freeaddrinfo`, `uv_getnameinfo`) ---
+
+pub export "C" fn uv_freeaddrinfo(ai_opt: Option[Ptr[mut CVoid]]) {
+  let Some(ai) = ai_opt else { return }
+  sys_freeaddrinfo(ai)
+}
+
+pub export "C" fn uv_getaddrinfo(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  req_opt: Option[Ptr[mut UvGetAddrInfo]],
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvGetAddrInfo], CInt, Option[Ptr[mut CVoid]]) -> Unit],
+  node_opt: Option[Ptr[CChar]],
+  service_opt: Option[Ptr[CChar]],
+  hints_opt: Option[Ptr[CVoid]],
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(gp) = req_opt else { return UV_EINVAL.to_i32() }
+  if node_opt.is_none() and service_opt.is_none() { return UV_EINVAL.to_i32() }
+
+  let res_box: mut [U64; 1] = [0u64]
+  let raw_rc = sys_getaddrinfo(node_opt, service_opt, hints_opt, res_box.as_mut_ptr())
+  let uv_rc = translate_eai_error(raw_rc)
+  let ai_out = if uv_rc == 0i32 {
+    unsafe { Ptr.from_addr@[CVoid](res_box[0]) }
+  } else {
+    None
+  }
+  {
+    let scoped g = unsafe { borrow_mut_scoped(gp) }
+    g.base.req_type = UV_GETADDRINFO.to_i32()
+    g.loop_ptr = Some(lp_ptr)
+    g.cb = cb_opt
+    g.addrinfo = ai_out
+    g.retcode = uv_rc
+  }
+  if cb_opt.is_some() {
+    let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+    let Some(bptr) = loop_box_ptr(lp) else { return uv_rc }
+    let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+    lb.core.active_reqs = lb.core.active_reqs.wrapping_add(1)
+    io_push_done(lb.core.io, gp.addr(), -1, 0, REQ_KIND_GETADDRINFO, uv_rc)
+    sync_loop_fields(lp, lb)
+    return 0i32
+  }
+  uv_rc
+}
+
+pub export "C" fn uv_getnameinfo(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  req_opt: Option[Ptr[mut UvGetNameInfo]],
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvGetNameInfo], CInt, Ptr[CChar], Ptr[CChar]) -> Unit],
+  addr_opt: Option[Ptr[CVoid]],
+  flags: CInt,
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(gp) = req_opt else { return UV_EINVAL.to_i32() }
+  let Some(addr) = addr_opt else { return UV_EINVAL.to_i32() }
+  let fam = unsafe { addr.cast@[U8]().byte_offset(1).read() }.to_i32()
+  let salen = if fam == AF_INET {
+    16u32
+  } else if fam == AF_INET6 {
+    28u32
+  } else {
+    return UV_EINVAL.to_i32()
+  }
+  let host_ptr = unsafe { gp.byte_offset(252).cast@[CChar]() }
+  let serv_ptr = unsafe { gp.byte_offset(1277).cast@[CChar]() }
+  let raw_rc = sys_getnameinfo(addr, salen, Some(host_ptr), 1025u32, Some(serv_ptr), 32u32, flags)
+  let uv_rc = translate_eai_error(raw_rc)
+  {
+    let scoped g = unsafe { borrow_mut_scoped(gp) }
+    g.base.req_type = UV_GETNAMEINFO.to_i32()
+    g.loop_ptr = Some(lp_ptr)
+    g.getnameinfo_cb = cb_opt
+    g.retcode = uv_rc
+  }
+  if cb_opt.is_some() {
+    let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+    let Some(bptr) = loop_box_ptr(lp) else { return uv_rc }
+    let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+    lb.core.active_reqs = lb.core.active_reqs.wrapping_add(1)
+    io_push_done(lb.core.io, gp.addr(), -1, 0, REQ_KIND_GETNAMEINFO, uv_rc)
+    sync_loop_fields(lp, lb)
+    return 0i32
+  }
+  uv_rc
+}
+
+// --- TTY & Handle Guessing Exports (`uv_tty_*`, `uv_guess_handle`) ---
+
+pub export "C" fn uv_guess_handle(file: CInt) -> CInt {
+  if file < 0i32 { return UV_UNKNOWN_HANDLE.to_i32() }
+  if sys_isatty(file) != 0i32 { return UV_TTY.to_i32() }
+  let st: mut [DarwinStat; 1] = [empty_darwin_stat()]
+  if sys_fstat(file, st.as_mut_ptr()) != 0i32 { return UV_UNKNOWN_HANDLE.to_i32() }
+  let ft = st[0].st_mode & 0xF000u16
+  if ft == 0x8000u16 { return UV_FILE.to_i32() }      // S_IFREG
+  if ft == 0x1000u16 { return UV_NAMED_PIPE.to_i32() } // S_IFIFO
+  if ft == 0xC000u16 { return UV_TCP.to_i32() }       // S_IFSOCK
+  UV_UNKNOWN_HANDLE.to_i32()
+}
+
+pub export "C" fn uv_tty_init(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  tty_opt: Option[Ptr[mut UvTty]],
+  fd: CInt,
+  _unused: CInt,
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(tp) = tty_opt else { return UV_EINVAL.to_i32() }
+  if fd < 0i32 { return UV_EBADF.to_i32() }
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let Some(bptr) = loop_box_ptr(lp) else { return UV_EINVAL.to_i32() }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  let id = loop_init_handle(lb.core, UV_TTY, tp.addr())
+  let sidx = io_alloc_stream(lb.core.io, tp.addr())
+  handle_set_aux(lb.core, id, sidx.to_i32())
+  if sidx >= 0 and sidx < lb.core.io.streams.len {
+    lb.core.io.streams[sidx].fd = fd
+  }
+  let scoped t = unsafe { borrow_mut_scoped(tp) }
+  init_base_handle(lp_ptr, t.stream.base, UV_TTY, id)
+  t.stream.write_queue_size = 0u64
+  t.stream.alloc_cb = None
+  t.stream.read_cb = None
+  t.stream.connect_req = None
+  t.stream.shutdown_req = None
+  t.stream.connection_cb = None
+  sync_loop_fields(lp, lb)
+  0i32
+}
+
+pub export "C" fn uv_tty_set_mode(_tty: Option[Ptr[mut UvTty]], _mode: CInt) -> CInt = 0i32
+pub export "C" fn uv_tty_reset_mode() -> CInt = 0i32
+
+pub export "C" fn uv_tty_get_winsize(
+  tty_opt: Option[Ptr[mut UvTty]],
+  width_opt: Option[Ptr[mut CInt]],
+  height_opt: Option[Ptr[mut CInt]],
+) -> CInt {
+  let Some(tp) = tty_opt else { return UV_EINVAL.to_i32() }
+  let Some(wp) = width_opt else { return UV_EINVAL.to_i32() }
+  let Some(hp) = height_opt else { return UV_EINVAL.to_i32() }
+  let lp_ptr = {
+    let scoped t = unsafe { borrow_scoped(tp.as_const()) }
+    let Some(lp) = t.stream.base.loop_ptr else { return UV_EINVAL.to_i32() }
+    lp
+  }
+  let id = {
+    let scoped t = unsafe { borrow_scoped(tp.as_const()) }
+    let Some(hid) = handle_id_of(t.stream.base) else { return UV_EINVAL.to_i32() }
+    hid
+  }
+  let fd = {
+    let scoped lp = unsafe { borrow_scoped(lp_ptr.as_const()) }
+    let Some(bp) = loop_box_ptr(lp) else { return UV_EINVAL.to_i32() }
+    let scoped lb = unsafe { borrow_scoped(bp.as_const()) }
+    let sidx = handle_get_aux(lb.core, id).to_int()
+    if sidx >= 0 and sidx < lb.core.io.streams.len { lb.core.io.streams[sidx].fd + 0i32 } else { -1i32 }
+  }
+  if fd < 0i32 { return UV_EBADF.to_i32() }
+  let (rc, w, h) = sys_tty_winsize(fd)
+  if rc == 0i32 {
+    unsafe {
+      wp.write(w)
+      hp.write(h)
+    }
+  }
+  rc
+}

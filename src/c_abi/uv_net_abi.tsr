@@ -1,0 +1,2509 @@
+/// Phase 2 quarantined stock `<uv.h>` C ABI for Streams, TCP, Pipe, UDP, Poll, and IP utilities.
+/// Manifest budget: `allow_effects = ["Unsafe"]`, `allow_unsafe = true`, `allow_extern = []`.
+mod uv.net_abi
+
+use std.ffi.{
+  CChar,
+  CInt,
+  CSize,
+  CSSize,
+  CUInt,
+  CVoid,
+  Ptr,
+  borrow_mut_scoped,
+  borrow_scoped,
+}
+use uv.c_types.{
+  LoopBox,
+  SockAddrIn,
+  SockAddrIn6,
+  SockAddrUn,
+  UvBuf,
+  UvConnect,
+  UvHandle,
+  UvLoop,
+  UvPipe,
+  UvPoll,
+  UvShutdown,
+  UvStream,
+  UvTcp,
+  UvUdp,
+  UvUdpSend,
+  UvWrite,
+  handle_id_of,
+  init_base_handle,
+  loop_box_ptr,
+  sync_loop_fields,
+}
+use uv.core.io_state.{
+  DoneReq,
+  RawBuf,
+  UdpSendState,
+  io_alloc_stream,
+  io_alloc_udp,
+  io_close_fd,
+  io_fd_exists,
+  io_free_stream,
+  io_free_udp,
+  io_has_done,
+  io_lookup_fd,
+  io_pop_done,
+  io_push_done,
+  io_start,
+  io_stop,
+  stream_advance_write,
+  stream_enqueue_write,
+  stream_front_write_slice,
+  stream_has_pending_writes,
+}
+use uv.core.loop_state.{
+  handle_flags,
+  handle_get_aux,
+  handle_is_closing,
+  handle_set_aux,
+  handle_start_active,
+  handle_stop_active,
+  loop_init_handle,
+}
+use uv.core.types.{
+  HandleId,
+  IO_DISCONNECT,
+  IO_PROC_EXIT,
+  IO_READ,
+  IO_SIGNAL,
+  IO_WRITE,
+  STREAM_CONNECTING,
+  STREAM_GOT_EOF,
+  STREAM_LISTENING,
+  STREAM_READABLE,
+  STREAM_READING,
+  STREAM_SHUT,
+  STREAM_SHUTTING,
+  STREAM_TCP_KEEPALIVE,
+  STREAM_TCP_NODELAY,
+  STREAM_WRITABLE,
+  UDP_BOUND,
+  UDP_CONNECTED,
+  UDP_RECVING,
+  UV_CONNECT,
+  UV_EAGAIN,
+  UV_EBADF,
+  UV_ECANCELED,
+  UV_EFAULT,
+  UV_EINPROGRESS,
+  UV_EINVAL,
+  UV_ENOBUFS,
+  UV_ENOMEM,
+  UV_ENOTCONN,
+  UV_EOF,
+  UV_NAMED_PIPE,
+  UV_OK,
+  UV_POLL,
+  UV_SHUTDOWN,
+  UV_TCP,
+  UV_TTY,
+  UV_UDP,
+  UV_UDP_SEND,
+  UV_WRITE,
+}
+use uv.sys_ext_abi.{
+  dispatch_ext_done_req,
+  dispatch_proc_exit_event,
+  dispatch_signal_event,
+}
+use uv.sys_abi.{
+  AF_INET,
+  AF_INET6,
+  AF_UNIX,
+  IPPROTO_IP,
+  IPPROTO_IPV6,
+  IPPROTO_TCP,
+  IPV6_V6ONLY,
+  IP_TTL,
+  SOCK_DGRAM,
+  SOCK_STREAM,
+  SOL_SOCKET,
+  SO_BROADCAST,
+  SO_KEEPALIVE,
+  SO_REUSEADDR,
+  SO_REUSEPORT,
+  TCP_KEEPALIVE,
+  TCP_NODELAY,
+  sys_accept,
+  sys_bind,
+  sys_close_fd,
+  sys_connect,
+  sys_get_so_error,
+  sys_getpeername,
+  sys_getsockname,
+  sys_inet_ntop,
+  sys_inet_pton,
+  sys_listen,
+  sys_pipe_pair,
+  sys_prepare_socket,
+  sys_read_raw,
+  sys_recvfrom_raw,
+  sys_sendto_raw,
+  sys_set_nonblock,
+  sys_setsockopt_int,
+  sys_shutdown_wr,
+  sys_socket,
+  sys_unlink,
+  sys_write_raw,
+}
+
+let REQ_KIND_WRITE: I32 = 1i32
+let REQ_KIND_SHUTDOWN: I32 = 2i32
+let REQ_KIND_CONNECT: I32 = 3i32
+let REQ_KIND_UDP_SEND: I32 = 4i32
+
+fn htons_u16(port: Int) -> U16 {
+  let p = (port & 0xFFFF).to_u16()
+  ((p & 0x00FFu16) << 8u16) | ((p >> 8u16) & 0x00FFu16)
+}
+
+fn cstr_len(p: Ptr[CChar], max_len: Int) -> Int {
+  let mut i = 0
+  while i < max_len {
+    let b = unsafe { p.byte_offset(i).read() }
+    if b == 0i8 { return i }
+    i += 1
+  }
+  max_len
+}
+
+fn sockaddr_family(addr: Ptr[CVoid]) -> CInt {
+  // On Darwin BSD, byte 0 is sa_len, byte 1 is sa_family
+  let fam = unsafe { addr.cast@[U8]().byte_offset(1).read() }
+  fam.to_i32()
+}
+
+fn sockaddr_len_for_family(fam: CInt) -> U32 {
+  if fam == AF_INET { return 16u32 }
+  if fam == AF_INET6 { return 28u32 }
+  if fam == AF_UNIX { return 106u32 }
+  0u32
+}
+
+// --- IP Address & Formatting Exports ---
+
+pub export "C" fn uv_inet_pton(af: CInt, src_opt: Option[Ptr[CChar]], dst_opt: Option[Ptr[mut CVoid]]) -> CInt {
+  let Some(src) = src_opt else { return UV_EINVAL.to_i32() }
+  let Some(dst) = dst_opt else { return UV_EINVAL.to_i32() }
+  sys_inet_pton(af, src, dst)
+}
+
+pub export "C" fn uv_inet_ntop(
+  af: CInt,
+  src_opt: Option[Ptr[CVoid]],
+  dst_opt: Option[Ptr[mut CChar]],
+  size: CSize,
+) -> CInt {
+  let Some(src) = src_opt else { return UV_EINVAL.to_i32() }
+  let Some(dst) = dst_opt else { return UV_EINVAL.to_i32() }
+  sys_inet_ntop(af, src, dst, size.to_u32())
+}
+
+pub export "C" fn uv_ip4_addr(
+  ip_opt: Option[Ptr[CChar]],
+  port: CInt,
+  addr_opt: Option[Ptr[mut SockAddrIn]],
+) -> CInt {
+  let Some(ip) = ip_opt else { return UV_EINVAL.to_i32() }
+  let Some(ap) = addr_opt else { return UV_EINVAL.to_i32() }
+  if port < 0i32 or port > 65535i32 { return UV_EINVAL.to_i32() }
+  let scoped a = unsafe { borrow_mut_scoped(ap) }
+  a.sin_len = 16u8
+  a.sin_family = AF_INET.to_u8()
+  a.sin_port = htons_u16(port.to_int())
+  a.sin_addr = 0u32
+  a.sin_zero = [0u8; 8]
+  let dst = unsafe { ap.byte_offset(4).cast@[CVoid]() }
+  sys_inet_pton(AF_INET, ip, dst)
+}
+
+pub export "C" fn uv_ip6_addr(
+  ip_opt: Option[Ptr[CChar]],
+  port: CInt,
+  addr_opt: Option[Ptr[mut SockAddrIn6]],
+) -> CInt {
+  let Some(ip) = ip_opt else { return UV_EINVAL.to_i32() }
+  let Some(ap) = addr_opt else { return UV_EINVAL.to_i32() }
+  if port < 0i32 or port > 65535i32 { return UV_EINVAL.to_i32() }
+  let scoped a = unsafe { borrow_mut_scoped(ap) }
+  a.sin6_len = 28u8
+  a.sin6_family = AF_INET6.to_u8()
+  a.sin6_port = htons_u16(port.to_int())
+  a.sin6_flowinfo = 0u32
+  a.sin6_addr = [0u8; 16]
+  a.sin6_scope_id = 0u32
+  let dst = unsafe { ap.byte_offset(8).cast@[CVoid]() }
+  sys_inet_pton(AF_INET6, ip, dst)
+}
+
+pub export "C" fn uv_ip4_name(
+  src_opt: Option[Ptr[SockAddrIn]],
+  dst_opt: Option[Ptr[mut CChar]],
+  size: CSize,
+) -> CInt {
+  let Some(src) = src_opt else { return UV_EINVAL.to_i32() }
+  let Some(dst) = dst_opt else { return UV_EINVAL.to_i32() }
+  let addr_ptr = unsafe { src.byte_offset(4).cast@[CVoid]() }
+  sys_inet_ntop(AF_INET, addr_ptr, dst, size.to_u32())
+}
+
+pub export "C" fn uv_ip6_name(
+  src_opt: Option[Ptr[SockAddrIn6]],
+  dst_opt: Option[Ptr[mut CChar]],
+  size: CSize,
+) -> CInt {
+  let Some(src) = src_opt else { return UV_EINVAL.to_i32() }
+  let Some(dst) = dst_opt else { return UV_EINVAL.to_i32() }
+  let addr_ptr = unsafe { src.byte_offset(8).cast@[CVoid]() }
+  sys_inet_ntop(AF_INET6, addr_ptr, dst, size.to_u32())
+}
+
+pub export "C" fn uv_ip_name(
+  src_opt: Option[Ptr[CVoid]],
+  dst_opt: Option[Ptr[mut CChar]],
+  size: CSize,
+) -> CInt {
+  let Some(src) = src_opt else { return UV_EINVAL.to_i32() }
+  let Some(dst) = dst_opt else { return UV_EINVAL.to_i32() }
+  let fam = sockaddr_family(src)
+  if fam == AF_INET {
+    return sys_inet_ntop(AF_INET, unsafe { src.byte_offset(4) }, dst, size.to_u32())
+  }
+  if fam == AF_INET6 {
+    return sys_inet_ntop(AF_INET6, unsafe { src.byte_offset(8) }, dst, size.to_u32())
+  }
+  -47i32 // UV_EAFNOSUPPORT
+}
+
+// --- Internal Stream / UDP Helpers ---
+
+type StreamCtx = {
+  pub lp_addr: U64,
+  pub box_addr: U64,
+  pub id: HandleId,
+  pub idx: Int,
+}
+
+fn stream_context(sp: Ptr[mut UvStream]) -> Option[StreamCtx] {
+  let lp_ptr = {
+    let scoped s = unsafe { borrow_scoped(sp.as_const()) }
+    let Some(lp) = s.base.loop_ptr else { return None }
+    lp
+  }
+  let id = {
+    let scoped s = unsafe { borrow_scoped(sp.as_const()) }
+    let Some(hid) = handle_id_of(s.base) else { return None }
+    hid
+  }
+  let bptr = {
+    let scoped lp = unsafe { borrow_scoped(lp_ptr.as_const()) }
+    let Some(bp) = loop_box_ptr(lp) else { return None }
+    bp
+  }
+  let sidx = {
+    let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+    handle_get_aux(lb.core, id).to_int()
+  }
+  if sidx < 0 { return None }
+  Some(StreamCtx { lp_addr: lp_ptr.addr(), box_addr: bptr.addr(), id: id, idx: sidx })
+}
+
+fn udp_context(up: Ptr[mut UvUdp]) -> Option[StreamCtx] {
+  let lp_ptr = {
+    let scoped u = unsafe { borrow_scoped(up.as_const()) }
+    let Some(lp) = u.base.loop_ptr else { return None }
+    lp
+  }
+  let id = {
+    let scoped u = unsafe { borrow_scoped(up.as_const()) }
+    let Some(hid) = handle_id_of(u.base) else { return None }
+    hid
+  }
+  let bptr = {
+    let scoped lp = unsafe { borrow_scoped(lp_ptr.as_const()) }
+    let Some(bp) = loop_box_ptr(lp) else { return None }
+    bp
+  }
+  let uidx = {
+    let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+    handle_get_aux(lb.core, id).to_int()
+  }
+  if uidx < 0 { return None }
+  Some(StreamCtx { lp_addr: lp_ptr.addr(), box_addr: bptr.addr(), id: id, idx: uidx })
+}
+
+fn ensure_tcp_socket(lb: mut LoopBox, sidx: Int, domain: CInt) -> CInt {
+  if sidx < 0 or sidx >= lb.core.io.streams.len { return UV_EINVAL.to_i32() }
+  if lb.core.io.streams[sidx].fd >= 0i32 {
+    return lb.core.io.streams[sidx].fd
+  }
+  let fd = sys_socket(domain, SOCK_STREAM, 0i32)
+  if fd < 0i32 { return fd }
+  lb.core.io.streams[sidx].fd = fd
+  let fl = lb.core.io.streams[sidx].flags
+  if (fl & STREAM_TCP_NODELAY) != 0u32 {
+    let _ = sys_setsockopt_int(fd, IPPROTO_TCP, TCP_NODELAY, 1i32)
+  }
+  if (fl & STREAM_TCP_KEEPALIVE) != 0u32 {
+    let _ = sys_setsockopt_int(fd, SOL_SOCKET, SO_KEEPALIVE, 1i32)
+    let delay = lb.core.io.streams[sidx].keepalive_delay
+    if delay > 0u32 {
+      let _ = sys_setsockopt_int(fd, IPPROTO_TCP, TCP_KEEPALIVE, delay.to_i32())
+    }
+  }
+  fd
+}
+
+fn ensure_udp_socket(lb: mut LoopBox, uidx: Int, domain: CInt) -> CInt {
+  if uidx < 0 or uidx >= lb.core.io.udps.len { return UV_EINVAL.to_i32() }
+  if lb.core.io.udps[uidx].fd >= 0i32 {
+    return lb.core.io.udps[uidx].fd
+  }
+  let fd = sys_socket(domain, SOCK_DGRAM, 0i32)
+  if fd < 0i32 { return fd }
+  lb.core.io.udps[uidx].fd = fd
+  fd
+}
+
+fn maybe_complete_shutdown(lp_ptr: Ptr[mut UvLoop], bptr: Ptr[mut LoopBox], id: HandleId, sidx: Int) {
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  if sidx < 0 or sidx >= lb.core.io.streams.len { return }
+  let fl = lb.core.io.streams[sidx].flags
+  if (fl & STREAM_SHUTTING) == 0u32 or (fl & STREAM_SHUT) != 0u32 { return }
+  if stream_has_pending_writes(lb.core.io, sidx) { return }
+  let fd = lb.core.io.streams[sidx].fd
+  let req_addr = lb.core.io.streams[sidx].shutdown_req_addr
+  lb.core.io.streams[sidx].flags = (fl | STREAM_SHUT) & (0xFFFF_FFFFu32 ^ STREAM_WRITABLE)
+  lb.core.io.streams[sidx].shutdown_req_addr = 0u64
+  if fd >= 0i32 {
+    io_stop(lb.core.io, fd, IO_WRITE)
+  }
+  let rc = if fd >= 0i32 { sys_shutdown_wr(fd) } else { UV_ENOTCONN.to_i32() }
+  if req_addr != 0u64 {
+    io_push_done(lb.core.io, req_addr, id.idx, id.gen, REQ_KIND_SHUTDOWN, rc)
+  }
+  sync_loop_fields(lp, lb)
+}
+
+fn flush_stream_writes(lp_ptr: Ptr[mut UvLoop], bptr: Ptr[mut LoopBox], sp: Ptr[mut UvStream], id: HandleId, sidx: Int) {
+  let mut keep_going = true
+  while keep_going {
+    let (fd, slice_opt) = {
+      let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+      if sidx < 0 or sidx >= lb.core.io.streams.len { return }
+      (lb.core.io.streams[sidx].fd + 0i32, stream_front_write_slice(lb.core.io, sidx))
+    }
+    let Some((baddr, blen)) = slice_opt else {
+      {
+        let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+        if fd >= 0i32 { io_stop(lb.core.io, fd, IO_WRITE) }
+      }
+      maybe_complete_shutdown(lp_ptr, bptr, id, sidx)
+      return
+    }
+    if fd < 0i32 { return }
+    let Some(bp) = unsafe { Ptr.from_addr@[U8](baddr) } else { return }
+    let n = sys_write_raw(fd, bp.as_const(), blen)
+    if n >= 0i64 {
+      let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+      let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+      match stream_advance_write(lb.core.io, sidx, n.to_u64()) {
+        Some(done_req_addr) => {
+          io_push_done(lb.core.io, done_req_addr, id.idx, id.gen, REQ_KIND_WRITE, 0i32)
+        }
+        None => {}
+      }
+      let wqsz = if sidx < lb.core.io.streams.len { lb.core.io.streams[sidx].write_queue_size } else { 0u64 }
+      {
+        let scoped s = unsafe { borrow_mut_scoped(sp) }
+        s.write_queue_size = wqsz
+      }
+      if n.to_u64() < blen {
+        keep_going = false
+      }
+      sync_loop_fields(lp, lb)
+    } else if n == UV_EAGAIN.to_i64() or n == -4i64 {
+      keep_going = false
+    } else {
+      // Fatal write error: fail head request and stop writing
+      let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+      let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+      if sidx < lb.core.io.streams.len {
+        let head = lb.core.io.streams[sidx].write_head
+        if head >= 0 and head < lb.core.io.streams[sidx].write_queue.len {
+          let rem = lb.core.io.streams[sidx].write_queue[head].total_remaining
+          match stream_advance_write(lb.core.io, sidx, rem) {
+            Some(done_req_addr) => {
+              io_push_done(lb.core.io, done_req_addr, id.idx, id.gen, REQ_KIND_WRITE, n.to_i32())
+            }
+            None => {}
+          }
+        }
+        let wqsz = lb.core.io.streams[sidx].write_queue_size
+        let scoped s = unsafe { borrow_mut_scoped(sp) }
+        s.write_queue_size = wqsz
+      }
+      if fd >= 0i32 { io_stop(lb.core.io, fd, IO_WRITE) }
+      sync_loop_fields(lp, lb)
+      keep_going = false
+    }
+  }
+}
+
+fn dispatch_stream_read(lp_ptr: Ptr[mut UvLoop], bptr: Ptr[mut LoopBox], c_addr: U64, id: HandleId, sidx: Int) {
+  let Some(sp) = unsafe { Ptr.from_addr@[UvStream](c_addr) } else { return }
+  let mut count = 32
+  while count > 0 {
+    let (fd, reading) = {
+      let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+      if handle_is_closing(lb.core, id) or sidx < 0 or sidx >= lb.core.io.streams.len { return }
+      let fl = lb.core.io.streams[sidx].flags | 0u32
+      (lb.core.io.streams[sidx].fd + 0i32, (fl & STREAM_READING) != 0u32)
+    }
+    if not reading or fd < 0i32 { return }
+    let alloc_cb = {
+      let scoped s = unsafe { borrow_scoped(sp.as_const()) }
+      s.alloc_cb
+    }
+    let read_cb = {
+      let scoped s = unsafe { borrow_scoped(sp.as_const()) }
+      s.read_cb
+    }
+    let Some(acb) = alloc_cb else { return }
+    let Some(rcb) = read_cb else { return }
+
+    let buf_arr: mut [UvBuf; 1] = [UvBuf { base: None, len: 0u64 }]
+    let hp = unsafe { sp.cast@[UvHandle]() }
+    unsafe { acb(hp, 65536u64, buf_arr.as_mut_ptr()) }
+    let bptr_opt = buf_arr[0].base
+    let blen = buf_arr[0].len
+    if bptr_opt.is_none() or blen == 0u64 {
+      unsafe { rcb(sp, UV_ENOBUFS.to_i64(), buf_arr.as_ptr()) }
+      return
+    }
+    let Some(raw_base) = bptr_opt else { return }
+    let n = sys_read_raw(fd, unsafe { raw_base.cast@[U8]() }, blen)
+    if n > 0i64 {
+      unsafe { rcb(sp, n, buf_arr.as_ptr()) }
+      if n.to_u64() < blen {
+        return
+      }
+    } else if n == 0i64 {
+      // EOF: stop reading and deliver UV_EOF
+      {
+        let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+        let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+        if sidx < lb.core.io.streams.len {
+          let fl = lb.core.io.streams[sidx].flags
+          lb.core.io.streams[sidx].flags = (fl | STREAM_GOT_EOF) & (0xFFFF_FFFFu32 ^ (STREAM_READING | STREAM_READABLE))
+          io_stop(lb.core.io, fd, IO_READ)
+          if (lb.core.io.streams[sidx].flags & STREAM_LISTENING) == 0u32 {
+            handle_stop_active(lb.core, id)
+          }
+          sync_loop_fields(lp, lb)
+        }
+      }
+      unsafe { rcb(sp, UV_EOF.to_i64(), buf_arr.as_ptr()) }
+      return
+    } else if n == UV_EAGAIN.to_i64() {
+      unsafe { rcb(sp, 0i64, buf_arr.as_ptr()) }
+      return
+    } else if n == -4i64 {
+      // EINTR: retry
+      unsafe { rcb(sp, 0i64, buf_arr.as_ptr()) }
+    } else {
+      // Read error: stop reading and deliver negative error
+      {
+        let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+        let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+        if sidx < lb.core.io.streams.len {
+          let fl = lb.core.io.streams[sidx].flags
+          lb.core.io.streams[sidx].flags = fl & (0xFFFF_FFFFu32 ^ STREAM_READING)
+          io_stop(lb.core.io, fd, IO_READ)
+          handle_stop_active(lb.core, id)
+          sync_loop_fields(lp, lb)
+        }
+      }
+      unsafe { rcb(sp, n, buf_arr.as_ptr()) }
+      return
+    }
+    count -= 1
+  }
+}
+
+fn dispatch_stream_accept(bptr: Ptr[mut LoopBox], c_addr: U64, id: HandleId, sidx: Int) {
+  let Some(sp) = unsafe { Ptr.from_addr@[UvStream](c_addr) } else { return }
+  let mut guard_iter = 32
+  while guard_iter > 0 {
+    let (fd, listening) = {
+      let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+      if handle_is_closing(lb.core, id) or sidx < 0 or sidx >= lb.core.io.streams.len { return }
+      let fl = lb.core.io.streams[sidx].flags | 0u32
+      (lb.core.io.streams[sidx].fd + 0i32, (fl & STREAM_LISTENING) != 0u32)
+    }
+    if not listening or fd < 0i32 { return }
+    let conn_cb = {
+      let scoped s = unsafe { borrow_scoped(sp.as_const()) }
+      s.connection_cb
+    }
+    let cfd = sys_accept(fd)
+    if cfd == UV_EAGAIN.to_i32() { return }
+    if cfd < 0i32 {
+      match conn_cb {
+        Some(cb) => unsafe { cb(sp, cfd) }
+        None => {}
+      }
+      return
+    }
+    {
+      let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+      if sidx < lb.core.io.streams.len {
+        lb.core.io.streams[sidx].accepted_fd = cfd
+      }
+    }
+    match conn_cb {
+      Some(cb) => unsafe { cb(sp, 0i32) }
+      None => {}
+    }
+    // If connection_cb did not call uv_accept, close the orphan fd to avoid leaks
+    let leftover = {
+      let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+      if sidx < lb.core.io.streams.len {
+        let a = lb.core.io.streams[sidx].accepted_fd
+        lb.core.io.streams[sidx].accepted_fd = -1i32
+        a
+      } else {
+        -1i32
+      }
+    }
+    if leftover >= 0i32 {
+      sys_close_fd(leftover)
+    }
+    guard_iter -= 1
+  }
+}
+
+fn dispatch_udp_recv(bptr: Ptr[mut LoopBox], c_addr: U64, id: HandleId, uidx: Int) {
+  let Some(up) = unsafe { Ptr.from_addr@[UvUdp](c_addr) } else { return }
+  let mut count = 32
+  while count > 0 {
+    let (fd, recving) = {
+      let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+      if handle_is_closing(lb.core, id) or uidx < 0 or uidx >= lb.core.io.udps.len { return }
+      let fl = lb.core.io.udps[uidx].flags | 0u32
+      (lb.core.io.udps[uidx].fd + 0i32, (fl & UDP_RECVING) != 0u32)
+    }
+    if not recving or fd < 0i32 { return }
+    let alloc_cb = {
+      let scoped u = unsafe { borrow_scoped(up.as_const()) }
+      u.alloc_cb
+    }
+    let recv_cb = {
+      let scoped u = unsafe { borrow_scoped(up.as_const()) }
+      u.recv_cb
+    }
+    let Some(acb) = alloc_cb else { return }
+    let Some(rcb) = recv_cb else { return }
+
+    let buf_arr: mut [UvBuf; 1] = [UvBuf { base: None, len: 0u64 }]
+    let hp = unsafe { up.cast@[UvHandle]() }
+    unsafe { acb(hp, 65536u64, buf_arr.as_mut_ptr()) }
+    let bptr_opt = buf_arr[0].base
+    let blen = buf_arr[0].len
+    if bptr_opt.is_none() or blen == 0u64 {
+      unsafe { rcb(up, UV_ENOBUFS.to_i64(), buf_arr.as_ptr(), None, 0u32) }
+      return
+    }
+    let Some(raw_base) = bptr_opt else { return }
+    let peer: mut [U8; 128] = [0u8; 128]
+    let peer_len: mut [U32; 1] = [128u32]
+    let n = sys_recvfrom_raw(
+      fd,
+      unsafe { raw_base.cast@[CVoid]() },
+      blen,
+      Some(unsafe { peer.as_mut_ptr().cast@[CVoid]() }),
+      Some(peer_len.as_mut_ptr()),
+    )
+    if n >= 0i64 {
+      let peer_opt = if peer_len[0] > 0u32 {
+        Some(unsafe { peer.as_ptr().cast@[CVoid]() })
+      } else {
+        None
+      }
+      unsafe { rcb(up, n, buf_arr.as_ptr(), peer_opt, 0u32) }
+    } else if n == UV_EAGAIN.to_i64() {
+      unsafe { rcb(up, 0i64, buf_arr.as_ptr(), None, 0u32) }
+      return
+    } else {
+      unsafe { rcb(up, n, buf_arr.as_ptr(), None, 0u32) }
+      return
+    }
+    count -= 1
+  }
+}
+
+fn flush_udp_sends(lp_ptr: Ptr[mut UvLoop], bptr: Ptr[mut LoopBox], up: Ptr[mut UvUdp], id: HandleId, uidx: Int) {
+  let mut keep = true
+  while keep {
+    let (fd, has_item) = {
+      let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+      if uidx < 0 or uidx >= lb.core.io.udps.len { return }
+      let u = lb.core.io.udps[uidx]
+      (u.fd, u.send_head < u.send_queue.len)
+    }
+    if not has_item or fd < 0i32 {
+      let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+      if fd >= 0i32 { io_stop(lb.core.io, fd, IO_WRITE) }
+      return
+    }
+    // Concatenate queued bufs into a contiguous datagram if needed
+    let (req_addr, total_len, first_base, first_len, nbufs, addr_len) = {
+      let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+      let head = lb.core.io.udps[uidx].send_head
+      if head < 0 or head >= lb.core.io.udps[uidx].send_queue.len { return }
+      let entry = lb.core.io.udps[uidx].send_queue[head]
+      let fb = if entry.bufs.len > 0 { entry.bufs[0].base } else { 0u64 }
+      let fl = if entry.bufs.len > 0 { entry.bufs[0].len } else { 0u64 }
+      (entry.req_addr, entry.total_len, fb, fl, entry.bufs.len, entry.addr_bytes.len)
+    }
+    let addr_buf: mut [U8; 128] = [0u8; 128]
+    if addr_len > 0 {
+      let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+      let head = lb.core.io.udps[uidx].send_head
+      if head >= 0 and head < lb.core.io.udps[uidx].send_queue.len {
+        let mut ai = 0
+        while ai < addr_len and ai < 128 and ai < lb.core.io.udps[uidx].send_queue[head].addr_bytes.len {
+          addr_buf[ai] = lb.core.io.udps[uidx].send_queue[head].addr_bytes[ai] | 0u8
+          ai += 1
+        }
+      }
+    }
+    let dest_opt = if addr_len > 0 {
+      Some(unsafe { addr_buf.as_ptr().cast@[CVoid]() })
+    } else {
+      None
+    }
+    let rc = if nbufs == 1 {
+      match unsafe { Ptr.from_addr@[CVoid](first_base) } {
+        Some(bp) => sys_sendto_raw(fd, bp.as_const(), first_len, dest_opt, addr_len.to_u32()),
+        None => UV_EINVAL.to_i64(),
+      }
+    } else {
+      let tmp: mut Vec[U8] = Vec.with_capacity(total_len.to_int())
+      {
+        let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+        let head = lb.core.io.udps[uidx].send_head
+        if head >= 0 and head < lb.core.io.udps[uidx].send_queue.len {
+          let mut bi = 0
+          while bi < lb.core.io.udps[uidx].send_queue[head].bufs.len {
+            let b = lb.core.io.udps[uidx].send_queue[head].bufs[bi]
+            match unsafe { Ptr.from_addr@[U8](b.base) } {
+              Some(p) => {
+                let mut k = 0
+                let bl = b.len.to_int()
+                while k < bl {
+                  tmp.push(unsafe { p.byte_offset(k).read() })
+                  k += 1
+                }
+              }
+              None => {}
+            }
+            bi += 1
+          }
+        }
+      }
+      sys_sendto_raw(fd, unsafe { tmp.as_ptr().cast@[CVoid]() }, tmp.len.to_u64(), dest_opt, addr_len.to_u32())
+    }
+    if rc == UV_EAGAIN.to_i64() {
+      keep = false
+    } else {
+      let status = if rc >= 0i64 { 0i32 } else { rc.to_i32() }
+      let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+      let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+      let head = lb.core.io.udps[uidx].send_head
+      lb.core.io.udps[uidx].send_head = head + 1
+      if lb.core.io.udps[uidx].send_head >= lb.core.io.udps[uidx].send_queue.len {
+        lb.core.io.udps[uidx].send_queue.clear()
+        lb.core.io.udps[uidx].send_head = 0
+      }
+      if lb.core.io.udps[uidx].send_queue_size >= total_len {
+        lb.core.io.udps[uidx].send_queue_size -= total_len
+      } else {
+        lb.core.io.udps[uidx].send_queue_size = 0u64
+      }
+      if lb.core.io.udps[uidx].send_queue_count > 0u64 {
+        lb.core.io.udps[uidx].send_queue_count -= 1u64
+      }
+      let sq_sz = lb.core.io.udps[uidx].send_queue_size
+      let sq_cnt = lb.core.io.udps[uidx].send_queue_count
+      {
+        let scoped u = unsafe { borrow_mut_scoped(up) }
+        u.send_queue_size = sq_sz
+        u.send_queue_count = sq_cnt
+      }
+      io_push_done(lb.core.io, req_addr, id.idx, id.gen, REQ_KIND_UDP_SEND, status)
+      sync_loop_fields(lp, lb)
+    }
+  }
+}
+
+// --- Loop Integration Hooks (called by `uv.c_abi` `uv_run` & `uv_close`) ---
+
+/// Delivers all completed stream write / shutdown / connect / UDP send callbacks.
+pub fn run_pending_io_reqs(lp_ptr: Ptr[mut UvLoop], bptr: Ptr[mut LoopBox]) -> Bool {
+  let mut ran = false
+  let mut more = true
+  while more {
+    let item_opt = {
+      let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+      let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+      let d = io_pop_done(lb.core.io)
+      if d.is_some() {
+        if lb.core.active_reqs > 0 { lb.core.active_reqs -= 1 }
+        sync_loop_fields(lp, lb)
+      }
+      d
+    }
+    let Some(done) = item_opt else {
+      more = false
+      break
+    }
+    ran = true
+    if done.req_kind == REQ_KIND_WRITE {
+      match unsafe { Ptr.from_addr@[UvWrite](done.req_addr) } {
+        Some(wp) => {
+          let cb = {
+            let scoped w = unsafe { borrow_scoped(wp.as_const()) }
+            w.cb
+          }
+          match cb {
+            Some(f) => unsafe { f(wp, done.status) }
+            None => {}
+          }
+        }
+        None => {}
+      }
+    } else if done.req_kind == REQ_KIND_SHUTDOWN {
+      match unsafe { Ptr.from_addr@[UvShutdown](done.req_addr) } {
+        Some(shp) => {
+          let cb = {
+            let scoped sh = unsafe { borrow_scoped(shp.as_const()) }
+            sh.cb
+          }
+          match cb {
+            Some(f) => unsafe { f(shp, done.status) }
+            None => {}
+          }
+        }
+        None => {}
+      }
+    } else if done.req_kind == REQ_KIND_CONNECT {
+      match unsafe { Ptr.from_addr@[UvConnect](done.req_addr) } {
+        Some(cp) => {
+          let cb = {
+            let scoped c = unsafe { borrow_scoped(cp.as_const()) }
+            c.cb
+          }
+          match cb {
+            Some(f) => unsafe { f(cp, done.status) }
+            None => {}
+          }
+        }
+        None => {}
+      }
+    } else if done.req_kind == REQ_KIND_UDP_SEND {
+      match unsafe { Ptr.from_addr@[UvUdpSend](done.req_addr) } {
+        Some(usp) => {
+          let cb = {
+            let scoped us = unsafe { borrow_scoped(usp.as_const()) }
+            us.cb
+          }
+          match cb {
+            Some(f) => unsafe { f(usp, done.status) }
+            None => {}
+          }
+        }
+        None => {}
+      }
+    } else {
+      dispatch_ext_done_req(lp_ptr, bptr, done)
+    }
+  }
+  ran
+}
+
+/// Dispatches ready `(fd_or_ident, event_mask)` pairs returned by `sys_poller_poll_io`.
+pub fn dispatch_io_events(lp_ptr: Ptr[mut UvLoop], bptr: Ptr[mut LoopBox], ready: rd Vec[(I32, U32)]) {
+  let mut i = 0
+  while i < ready.len {
+    let (fd, mask) = ready[i]
+    if (mask & IO_SIGNAL) != 0u32 {
+      dispatch_signal_event(lp_ptr, bptr, fd)
+      i += 1
+      continue
+    }
+    if (mask & IO_PROC_EXIT) != 0u32 {
+      dispatch_proc_exit_event(lp_ptr, bptr, fd)
+      i += 1
+      continue
+    }
+    let w_opt = {
+      let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+      io_lookup_fd(lb.core.io, fd)
+    }
+    match w_opt {
+      Some(w) => {
+        let id = HandleId { idx: w.slot_idx.to_int(), gen: w.slot_gen.to_int() }
+        let kind = w.kind.to_int()
+        if kind == UV_TCP or kind == UV_NAMED_PIPE or kind == UV_TTY {
+          let (sidx, c_addr, flags, conn_req) = {
+            let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+            let aux = handle_get_aux(lb.core, id).to_int()
+            if aux >= 0 and aux < lb.core.io.streams.len {
+              let st = lb.core.io.streams[aux]
+              (aux, st.c_handle_addr, st.flags, st.connect_req_addr)
+            } else {
+              (-1, 0u64, 0u32, 0u64)
+            }
+          }
+          if sidx >= 0 {
+            match unsafe { Ptr.from_addr@[UvStream](c_addr) } {
+              Some(sp) => {
+                // 1. Pending non-blocking connect completion
+                if (flags & STREAM_CONNECTING) != 0u32 and ((mask & IO_WRITE) != 0u32 or (mask & IO_DISCONNECT) != 0u32) {
+                  let err = sys_get_so_error(fd)
+                  {
+                    let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+                    let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+                    if sidx < lb.core.io.streams.len {
+                      lb.core.io.streams[sidx].flags = lb.core.io.streams[sidx].flags & (0xFFFF_FFFFu32 ^ STREAM_CONNECTING)
+                      lb.core.io.streams[sidx].connect_req_addr = 0u64
+                      if not stream_has_pending_writes(lb.core.io, sidx) {
+                        io_stop(lb.core.io, fd, IO_WRITE)
+                      }
+                      if conn_req != 0u64 {
+                        io_push_done(lb.core.io, conn_req, id.idx, id.gen, REQ_KIND_CONNECT, err)
+                      }
+                      sync_loop_fields(lp, lb)
+                    }
+                  }
+                  let _ = run_pending_io_reqs(lp_ptr, bptr)
+                }
+                // 2. Listening server accept
+                if (flags & STREAM_LISTENING) != 0u32 and (mask & IO_READ) != 0u32 {
+                  dispatch_stream_accept(bptr, c_addr, id, sidx)
+                }
+                // 3. Stream read
+                if (mask & (IO_READ | IO_DISCONNECT)) != 0u32 {
+                  dispatch_stream_read(lp_ptr, bptr, c_addr, id, sidx)
+                }
+                // 4. Stream queued writes
+                if (mask & IO_WRITE) != 0u32 {
+                  flush_stream_writes(lp_ptr, bptr, sp, id, sidx)
+                }
+              }
+              None => {}
+            }
+          }
+        } else if kind == UV_UDP {
+          let (uidx, c_addr) = {
+            let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+            let aux = handle_get_aux(lb.core, id).to_int()
+            if aux >= 0 and aux < lb.core.io.udps.len {
+              (aux, lb.core.io.udps[aux].c_handle_addr | 0u64)
+            } else {
+              (-1, 0u64)
+            }
+          }
+          if uidx >= 0 {
+            match unsafe { Ptr.from_addr@[UvUdp](c_addr) } {
+              Some(up) => {
+                if (mask & (IO_READ | IO_DISCONNECT)) != 0u32 {
+                  dispatch_udp_recv(bptr, c_addr, id, uidx)
+                }
+                if (mask & IO_WRITE) != 0u32 {
+                  flush_udp_sends(lp_ptr, bptr, up, id, uidx)
+                }
+              }
+              None => {}
+            }
+          }
+        } else if kind == UV_POLL {
+          let (c_addr, want) = {
+            let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+            if id.idx >= 0 and id.idx < lb.core.slots.len {
+              (lb.core.slots[id.idx].c_handle_addr | 0u64, w.pevents)
+            } else {
+              (0u64, 0u32)
+            }
+          }
+          let ev = mask & want
+          if ev != 0u32 {
+            match unsafe { Ptr.from_addr@[UvPoll](c_addr) } {
+              Some(pp) => {
+                let cb = {
+                  let scoped p = unsafe { borrow_scoped(pp.as_const()) }
+                  p.poll_cb
+                }
+                match cb {
+                  Some(f) => unsafe { f(pp, 0i32, ev.to_i32()) }
+                  None => {}
+                }
+              }
+              None => {}
+            }
+          }
+        }
+      }
+      None => {}
+    }
+    i += 1
+  }
+}
+
+/// Tears down socket/kqueue/pending-req state when `uv_close` is called on a Phase 2 handle.
+pub fn close_io_handle(lp_ptr: Ptr[mut UvLoop], bptr: Ptr[mut LoopBox], id: HandleId, kind: Int) {
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  if kind == UV_TCP or kind == UV_NAMED_PIPE or kind == UV_TTY {
+    let sidx = handle_get_aux(lb.core, id).to_int()
+    if sidx >= 0 and sidx < lb.core.io.streams.len {
+      let fd = lb.core.io.streams[sidx].fd
+      if fd >= 0i32 {
+        io_close_fd(lb.core.io, fd)
+        sys_close_fd(fd)
+        lb.core.io.streams[sidx].fd = -1i32
+      }
+      let afd = lb.core.io.streams[sidx].accepted_fd
+      if afd >= 0i32 {
+        sys_close_fd(afd)
+        lb.core.io.streams[sidx].accepted_fd = -1i32
+      }
+      let creq = lb.core.io.streams[sidx].connect_req_addr
+      if creq != 0u64 {
+        lb.core.io.streams[sidx].connect_req_addr = 0u64
+        io_push_done(lb.core.io, creq, id.idx, id.gen, REQ_KIND_CONNECT, UV_ECANCELED.to_i32())
+      }
+      let sreq = lb.core.io.streams[sidx].shutdown_req_addr
+      if sreq != 0u64 {
+        lb.core.io.streams[sidx].shutdown_req_addr = 0u64
+        io_push_done(lb.core.io, sreq, id.idx, id.gen, REQ_KIND_SHUTDOWN, UV_ECANCELED.to_i32())
+      }
+      let mut wh = lb.core.io.streams[sidx].write_head
+      while wh >= 0 and wh < lb.core.io.streams[sidx].write_queue.len {
+        let raddr = lb.core.io.streams[sidx].write_queue[wh].req_addr
+        io_push_done(lb.core.io, raddr, id.idx, id.gen, REQ_KIND_WRITE, UV_ECANCELED.to_i32())
+        wh += 1
+      }
+      // If a bound pipe created a socket path, unlink it on close (matches libuv)
+      if kind == UV_NAMED_PIPE and lb.core.io.streams[sidx].pipe_path.len > 0 {
+        let pp = unsafe { lb.core.io.streams[sidx].pipe_path.as_ptr().cast@[CChar]() }
+        sys_unlink(pp)
+      }
+      io_free_stream(lb.core.io, sidx)
+      handle_set_aux(lb.core, id, -1i32)
+    }
+  } else if kind == UV_UDP {
+    let uidx = handle_get_aux(lb.core, id).to_int()
+    if uidx >= 0 and uidx < lb.core.io.udps.len {
+      let fd = lb.core.io.udps[uidx].fd
+      if fd >= 0i32 {
+        io_close_fd(lb.core.io, fd)
+        sys_close_fd(fd)
+        lb.core.io.udps[uidx].fd = -1i32
+      }
+      let mut sh = lb.core.io.udps[uidx].send_head
+      while sh >= 0 and sh < lb.core.io.udps[uidx].send_queue.len {
+        let raddr = lb.core.io.udps[uidx].send_queue[sh].req_addr
+        io_push_done(lb.core.io, raddr, id.idx, id.gen, REQ_KIND_UDP_SEND, UV_ECANCELED.to_i32())
+        sh += 1
+      }
+      io_free_udp(lb.core.io, uidx)
+      handle_set_aux(lb.core, id, -1i32)
+    }
+  } else if kind == UV_POLL {
+    let fd = handle_get_aux(lb.core, id)
+    if fd >= 0i32 {
+      io_stop(lb.core.io, fd, IO_READ | IO_WRITE | IO_DISCONNECT)
+      io_close_fd(lb.core.io, fd)
+      handle_set_aux(lb.core, id, -1i32)
+    }
+  }
+  sync_loop_fields(lp, lb)
+}
+
+// --- Common Stream Exports ---
+
+pub export "C" fn uv_fileno(handle_opt: Option[Ptr[UvHandle]], fd_out: Option[Ptr[mut CInt]]) -> CInt {
+  let Some(hp) = handle_opt else { return UV_EINVAL.to_i32() }
+  let Some(out) = fd_out else { return UV_EINVAL.to_i32() }
+  let (lp_ptr, id, kind) = {
+    let scoped h = unsafe { borrow_scoped(hp) }
+    let Some(lp) = h.loop_ptr else { return UV_EBADF.to_i32() }
+    let Some(hid) = handle_id_of(h) else { return UV_EBADF.to_i32() }
+    (lp, hid, h.handle_type.to_int())
+  }
+  let bptr = {
+    let scoped lp = unsafe { borrow_scoped(lp_ptr.as_const()) }
+    let Some(bp) = loop_box_ptr(lp) else { return UV_EBADF.to_i32() }
+    bp
+  }
+  let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+  let aux = handle_get_aux(lb.core, id).to_int()
+  let fd = if kind == UV_TCP or kind == UV_NAMED_PIPE {
+    if aux >= 0 and aux < lb.core.io.streams.len { lb.core.io.streams[aux].fd } else { -1i32 }
+  } else if kind == UV_UDP {
+    if aux >= 0 and aux < lb.core.io.udps.len { lb.core.io.udps[aux].fd } else { -1i32 }
+  } else if kind == UV_POLL {
+    aux.to_i32()
+  } else {
+    -1i32
+  }
+  if fd < 0i32 { return UV_EBADF.to_i32() }
+  unsafe { out.write(fd) }
+  0i32
+}
+
+pub export "C" fn uv_listen(
+  stream_opt: Option[Ptr[mut UvStream]],
+  backlog: CInt,
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvStream], CInt) -> Unit],
+) -> CInt {
+  let Some(sp) = stream_opt else { return UV_EINVAL.to_i32() }
+  let Some(ctx) = stream_context(sp) else { return UV_EINVAL.to_i32() }
+  let Some(lp_ptr) = unsafe { Ptr.from_addr@[UvLoop](ctx.lp_addr) } else { return UV_EINVAL.to_i32() }
+  let Some(bptr) = unsafe { Ptr.from_addr@[LoopBox](ctx.box_addr) } else { return UV_EINVAL.to_i32() }
+  let id = ctx.id
+  let sidx = ctx.idx
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  if sidx >= lb.core.io.streams.len { return UV_EINVAL.to_i32() }
+  let kind = {
+    let scoped s = unsafe { borrow_scoped(sp.as_const()) }
+    s.base.handle_type.to_int()
+  }
+  let mut fd = lb.core.io.streams[sidx].fd + 0i32
+  if fd < 0i32 {
+    if kind == UV_TCP {
+      // Listening on an unbound TCP handle auto-binds to 0.0.0.0:0 (matches libuv)
+      let nfd = ensure_tcp_socket(lb, sidx, AF_INET)
+      if nfd < 0i32 { return nfd }
+      let _ = sys_setsockopt_int(nfd, SOL_SOCKET, SO_REUSEADDR, 1i32)
+      let any_addr: [SockAddrIn; 1] = [SockAddrIn {
+        sin_len: 16u8,
+        sin_family: AF_INET.to_u8(),
+        sin_port: 0u16,
+        sin_addr: 0u32,
+        sin_zero: [0u8; 8],
+      }]
+      let brc = sys_bind(nfd, unsafe { any_addr.as_ptr().cast@[CVoid]() }, 16u32)
+      if brc != 0i32 { return brc }
+      fd = nfd
+    } else {
+      return UV_EINVAL.to_i32()
+    }
+  }
+  let rc = sys_listen(fd, backlog)
+  if rc != 0i32 { return rc }
+  {
+    let scoped s = unsafe { borrow_mut_scoped(sp) }
+    s.connection_cb = cb_opt
+  }
+  lb.core.io.streams[sidx].flags = (lb.core.io.streams[sidx].flags | STREAM_LISTENING) & (0xFFFF_FFFFu32 ^ (STREAM_READABLE | STREAM_WRITABLE))
+  io_start(lb.core.io, fd, id.idx, id.gen, kind, IO_READ)
+  handle_start_active(lb.core, id)
+  {
+    let scoped s = unsafe { borrow_mut_scoped(sp) }
+    s.base.flags = handle_flags(lb.core, id)
+  }
+  sync_loop_fields(lp, lb)
+  0i32
+}
+
+pub export "C" fn uv_accept(
+  server_opt: Option[Ptr[mut UvStream]],
+  client_opt: Option[Ptr[mut UvStream]],
+) -> CInt {
+  let Some(srv) = server_opt else { return UV_EINVAL.to_i32() }
+  let Some(cli) = client_opt else { return UV_EINVAL.to_i32() }
+  let Some(srv_ctx) = stream_context(srv) else { return UV_EINVAL.to_i32() }
+  let Some(cli_ctx) = stream_context(cli) else { return UV_EINVAL.to_i32() }
+  let Some(bptr) = unsafe { Ptr.from_addr@[LoopBox](srv_ctx.box_addr) } else { return UV_EINVAL.to_i32() }
+  let srv_idx = srv_ctx.idx
+  let cli_idx = cli_ctx.idx
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  if srv_idx >= lb.core.io.streams.len or cli_idx >= lb.core.io.streams.len {
+    return UV_EINVAL.to_i32()
+  }
+  let afd = lb.core.io.streams[srv_idx].accepted_fd
+  if afd < 0i32 { return UV_EAGAIN.to_i32() }
+  lb.core.io.streams[srv_idx].accepted_fd = -1i32
+  lb.core.io.streams[cli_idx].fd = afd
+  lb.core.io.streams[cli_idx].flags = STREAM_READABLE | STREAM_WRITABLE
+  0i32
+}
+
+pub export "C" fn uv_read_start(
+  stream_opt: Option[Ptr[mut UvStream]],
+  alloc_cb: imm Option[extern "C" fn(Ptr[mut UvHandle], CSize, Ptr[mut UvBuf]) -> Unit],
+  read_cb: imm Option[extern "C" fn(Ptr[mut UvStream], CSSize, Ptr[UvBuf]) -> Unit],
+) -> CInt {
+  let Some(sp) = stream_opt else { return UV_EINVAL.to_i32() }
+  if alloc_cb.is_none() or read_cb.is_none() { return UV_EINVAL.to_i32() }
+  let Some(ctx) = stream_context(sp) else { return UV_EINVAL.to_i32() }
+  let Some(lp_ptr) = unsafe { Ptr.from_addr@[UvLoop](ctx.lp_addr) } else { return UV_EINVAL.to_i32() }
+  let Some(bptr) = unsafe { Ptr.from_addr@[LoopBox](ctx.box_addr) } else { return UV_EINVAL.to_i32() }
+  let id = ctx.id
+  let sidx = ctx.idx
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  if handle_is_closing(lb.core, id) or sidx >= lb.core.io.streams.len { return UV_EINVAL.to_i32() }
+  let fl = lb.core.io.streams[sidx].flags
+  if (fl & STREAM_READING) != 0u32 { return -37i32 } // UV_EALREADY
+  if (fl & STREAM_READABLE) == 0u32 { return UV_EINVAL.to_i32() }
+  let fd = lb.core.io.streams[sidx].fd
+  if fd < 0i32 { return UV_EINVAL.to_i32() }
+  let kind = {
+    let scoped s = unsafe { borrow_mut_scoped(sp) }
+    s.alloc_cb = alloc_cb
+    s.read_cb = read_cb
+    s.base.handle_type.to_int()
+  }
+  lb.core.io.streams[sidx].flags = fl | STREAM_READING
+  io_start(lb.core.io, fd, id.idx, id.gen, kind, IO_READ)
+  handle_start_active(lb.core, id)
+  {
+    let scoped s = unsafe { borrow_mut_scoped(sp) }
+    s.base.flags = handle_flags(lb.core, id)
+  }
+  sync_loop_fields(lp, lb)
+  0i32
+}
+
+pub export "C" fn uv_read_stop(stream_opt: Option[Ptr[mut UvStream]]) -> CInt {
+  let Some(sp) = stream_opt else { return UV_EINVAL.to_i32() }
+  let Some(ctx) = stream_context(sp) else { return 0i32 }
+  let Some(lp_ptr) = unsafe { Ptr.from_addr@[UvLoop](ctx.lp_addr) } else { return UV_EINVAL.to_i32() }
+  let Some(bptr) = unsafe { Ptr.from_addr@[LoopBox](ctx.box_addr) } else { return UV_EINVAL.to_i32() }
+  let id = ctx.id
+  let sidx = ctx.idx
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  if sidx >= lb.core.io.streams.len { return 0i32 }
+  let fl = lb.core.io.streams[sidx].flags
+  if (fl & STREAM_READING) == 0u32 { return 0i32 }
+  lb.core.io.streams[sidx].flags = fl & (0xFFFF_FFFFu32 ^ STREAM_READING)
+  let fd = lb.core.io.streams[sidx].fd
+  if fd >= 0i32 and (fl & STREAM_LISTENING) == 0u32 {
+    io_stop(lb.core.io, fd, IO_READ)
+  }
+  if (fl & STREAM_LISTENING) == 0u32 {
+    handle_stop_active(lb.core, id)
+  }
+  {
+    let scoped s = unsafe { borrow_mut_scoped(sp) }
+    s.base.flags = handle_flags(lb.core, id)
+  }
+  sync_loop_fields(lp, lb)
+  0i32
+}
+
+pub export "C" fn uv_try_write(
+  stream_opt: Option[Ptr[mut UvStream]],
+  bufs_opt: Option[Ptr[UvBuf]],
+  nbufs: CUInt,
+) -> CInt {
+  let Some(sp) = stream_opt else { return UV_EINVAL.to_i32() }
+  let Some(bufs) = bufs_opt else { return UV_EINVAL.to_i32() }
+  let Some(ctx) = stream_context(sp) else { return UV_EINVAL.to_i32() }
+  let Some(bptr) = unsafe { Ptr.from_addr@[LoopBox](ctx.box_addr) } else { return UV_EINVAL.to_i32() }
+  let sidx = ctx.idx
+  let (fd, busy) = {
+    let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+    if sidx >= lb.core.io.streams.len { return UV_EINVAL.to_i32() }
+    let st = lb.core.io.streams[sidx]
+    (st.fd, stream_has_pending_writes(lb.core.io, sidx) or (st.flags & STREAM_CONNECTING) != 0u32)
+  }
+  if fd < 0i32 { return UV_EBADF.to_i32() }
+  if busy { return UV_EAGAIN.to_i32() }
+  let mut written = 0i64
+  let mut i = 0
+  let nb = nbufs.to_int()
+  while i < nb {
+    let b = unsafe { bufs.offset(i).read() }
+    if b.len > 0u64 {
+      let Some(base) = b.base else { return UV_EFAULT.to_i32() }
+      let n = sys_write_raw(fd, unsafe { base.as_const().cast@[U8]() }, b.len)
+      if n < 0i64 {
+        if written > 0i64 { return written.to_i32() }
+        return n.to_i32()
+      }
+      written += n
+      if n.to_u64() < b.len { return written.to_i32() }
+    }
+    i += 1
+  }
+  written.to_i32()
+}
+
+pub export "C" fn uv_write(
+  req_opt: Option[Ptr[mut UvWrite]],
+  stream_opt: Option[Ptr[mut UvStream]],
+  bufs_opt: Option[Ptr[UvBuf]],
+  nbufs: CUInt,
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvWrite], CInt) -> Unit],
+) -> CInt {
+  let Some(wp) = req_opt else { return UV_EINVAL.to_i32() }
+  let Some(sp) = stream_opt else { return UV_EINVAL.to_i32() }
+  let Some(bufs) = bufs_opt else { return UV_EINVAL.to_i32() }
+  let nb = nbufs.to_int()
+  if nb <= 0 { return UV_EINVAL.to_i32() }
+  let Some(ctx) = stream_context(sp) else { return UV_EINVAL.to_i32() }
+  let Some(lp_ptr) = unsafe { Ptr.from_addr@[UvLoop](ctx.lp_addr) } else { return UV_EINVAL.to_i32() }
+  let Some(bptr) = unsafe { Ptr.from_addr@[LoopBox](ctx.box_addr) } else { return UV_EINVAL.to_i32() }
+  let id = ctx.id
+  let sidx = ctx.idx
+
+  let (fd, can_try_now, kind) = {
+    let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+    if handle_is_closing(lb.core, id) or sidx >= lb.core.io.streams.len { return UV_EINVAL.to_i32() }
+    let st = lb.core.io.streams[sidx]
+    let scoped s = unsafe { borrow_scoped(sp.as_const()) }
+    let empty_q = not stream_has_pending_writes(lb.core.io, sidx)
+    let conn = (st.flags & STREAM_CONNECTING) != 0u32
+    (st.fd, empty_q and not conn and st.fd >= 0i32, s.base.handle_type.to_int())
+  }
+  if fd < 0i32 { return UV_EBADF.to_i32() }
+
+  {
+    let scoped w = unsafe { borrow_mut_scoped(wp) }
+    w.base.req_type = UV_WRITE.to_i32()
+    w.cb = cb_opt
+    w.send_handle = None
+    w.handle = Some(sp)
+  }
+
+  // Fast path: try writing immediately with zero heap allocation when queue is empty
+  let mut bi = 0
+  let mut boff = 0u64
+  let mut immediate_err = 0i32
+  if can_try_now {
+    while bi < nb {
+      let b = unsafe { bufs.offset(bi).read() }
+      if b.len == 0u64 {
+        bi += 1
+        continue
+      }
+      let Some(base) = b.base else { return UV_EFAULT.to_i32() }
+      let n = sys_write_raw(fd, unsafe { base.as_const().cast@[U8]() }, b.len)
+      if n >= 0i64 {
+        if n.to_u64() == b.len {
+          bi += 1
+        } else {
+          boff = n.to_u64()
+          break
+        }
+      } else if n == UV_EAGAIN.to_i64() or n == -4i64 {
+        break
+      } else {
+        immediate_err = n.to_i32()
+        break
+      }
+    }
+  }
+
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  lb.core.active_reqs = lb.core.active_reqs.wrapping_add(1)
+
+  if immediate_err != 0i32 or bi >= nb {
+    // Fully written (or immediate error): queue completion for pending phase
+    io_push_done(lb.core.io, wp.addr(), id.idx, id.gen, REQ_KIND_WRITE, immediate_err)
+    sync_loop_fields(lp, lb)
+    return 0i32
+  }
+
+  // Remaining bytes: enqueue and arm IO_WRITE watcher
+  let rem_bufs: iso Vec[RawBuf] = Vec.with_capacity(nb - bi)
+  let mut total_rem = 0u64
+  let mut k = bi
+  while k < nb {
+    let b = unsafe { bufs.offset(k).read() }
+    let off = if k == bi { boff } else { 0u64 }
+    if b.len > off {
+      let baddr = match b.base {
+        Some(p) => p.addr().wrapping_add(off),
+        None => 0u64,
+      }
+      let rem_len = b.len - off
+      rem_bufs.push(RawBuf { base: baddr, len: rem_len })
+      total_rem = total_rem.wrapping_add(rem_len)
+    }
+    k += 1
+  }
+  stream_enqueue_write(lb.core.io, sidx, wp.addr(), rem_bufs, total_rem)
+  let wqsz = if sidx < lb.core.io.streams.len { lb.core.io.streams[sidx].write_queue_size } else { 0u64 }
+  {
+    let scoped s = unsafe { borrow_mut_scoped(sp) }
+    s.write_queue_size = wqsz
+  }
+  io_start(lb.core.io, fd, id.idx, id.gen, kind, IO_WRITE)
+  sync_loop_fields(lp, lb)
+  0i32
+}
+
+pub export "C" fn uv_shutdown(
+  req_opt: Option[Ptr[mut UvShutdown]],
+  stream_opt: Option[Ptr[mut UvStream]],
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvShutdown], CInt) -> Unit],
+) -> CInt {
+  let Some(shp) = req_opt else { return UV_EINVAL.to_i32() }
+  let Some(sp) = stream_opt else { return UV_EINVAL.to_i32() }
+  let Some(ctx) = stream_context(sp) else { return UV_EINVAL.to_i32() }
+  let Some(lp_ptr) = unsafe { Ptr.from_addr@[UvLoop](ctx.lp_addr) } else { return UV_EINVAL.to_i32() }
+  let Some(bptr) = unsafe { Ptr.from_addr@[LoopBox](ctx.box_addr) } else { return UV_EINVAL.to_i32() }
+  let id = ctx.id
+  let sidx = ctx.idx
+  {
+    let scoped sh = unsafe { borrow_mut_scoped(shp) }
+    sh.base.req_type = UV_SHUTDOWN.to_i32()
+    sh.handle = Some(sp)
+    sh.cb = cb_opt
+  }
+  let do_now = {
+    let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+    let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+    if handle_is_closing(lb.core, id) or sidx >= lb.core.io.streams.len { return UV_EINVAL.to_i32() }
+    let fl = lb.core.io.streams[sidx].flags
+    if (fl & STREAM_WRITABLE) == 0u32 or (fl & (STREAM_SHUTTING | STREAM_SHUT)) != 0u32 {
+      return UV_ENOTCONN.to_i32()
+    }
+    lb.core.io.streams[sidx].flags = fl | STREAM_SHUTTING
+    lb.core.io.streams[sidx].shutdown_req_addr = shp.addr()
+    lb.core.active_reqs = lb.core.active_reqs.wrapping_add(1)
+    sync_loop_fields(lp, lb)
+    not stream_has_pending_writes(lb.core.io, sidx)
+  }
+  if do_now {
+    maybe_complete_shutdown(lp_ptr, bptr, id, sidx)
+  }
+  0i32
+}
+
+pub export "C" fn uv_is_readable(stream_opt: Option[Ptr[UvStream]]) -> CInt {
+  let Some(sp) = stream_opt else { return 0i32 }
+  let (lp_ptr, id) = {
+    let scoped s = unsafe { borrow_scoped(sp) }
+    let Some(lp) = s.base.loop_ptr else { return 0i32 }
+    let Some(hid) = handle_id_of(s.base) else { return 0i32 }
+    (lp, hid)
+  }
+  let bptr = {
+    let scoped lp = unsafe { borrow_scoped(lp_ptr.as_const()) }
+    let Some(bp) = loop_box_ptr(lp) else { return 0i32 }
+    bp
+  }
+  let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+  let sidx = handle_get_aux(lb.core, id).to_int()
+  if sidx < 0 or sidx >= lb.core.io.streams.len { return 0i32 }
+  if (lb.core.io.streams[sidx].flags & STREAM_READABLE) != 0u32 { 1i32 } else { 0i32 }
+}
+
+pub export "C" fn uv_is_writable(stream_opt: Option[Ptr[UvStream]]) -> CInt {
+  let Some(sp) = stream_opt else { return 0i32 }
+  let (lp_ptr, id) = {
+    let scoped s = unsafe { borrow_scoped(sp) }
+    let Some(lp) = s.base.loop_ptr else { return 0i32 }
+    let Some(hid) = handle_id_of(s.base) else { return 0i32 }
+    (lp, hid)
+  }
+  let bptr = {
+    let scoped lp = unsafe { borrow_scoped(lp_ptr.as_const()) }
+    let Some(bp) = loop_box_ptr(lp) else { return 0i32 }
+    bp
+  }
+  let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+  let sidx = handle_get_aux(lb.core, id).to_int()
+  if sidx < 0 or sidx >= lb.core.io.streams.len { return 0i32 }
+  if (lb.core.io.streams[sidx].flags & STREAM_WRITABLE) != 0u32 { 1i32 } else { 0i32 }
+}
+
+pub export "C" fn uv_stream_set_blocking(stream_opt: Option[Ptr[mut UvStream]], blocking: CInt) -> CInt {
+  let Some(sp) = stream_opt else { return UV_EINVAL.to_i32() }
+  let Some(ctx) = stream_context(sp) else { return UV_EINVAL.to_i32() }
+  let Some(bptr) = unsafe { Ptr.from_addr@[LoopBox](ctx.box_addr) } else { return UV_EINVAL.to_i32() }
+  let sidx = ctx.idx
+  let fd = {
+    let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+    if sidx >= lb.core.io.streams.len { return UV_EINVAL.to_i32() }
+    lb.core.io.streams[sidx].fd + 0i32
+  }
+  if fd < 0i32 { return UV_EINVAL.to_i32() }
+  sys_set_nonblock(fd, blocking == 0i32)
+}
+
+pub export "C" fn uv_stream_get_write_queue_size(stream_opt: Option[Ptr[UvStream]]) -> CSize {
+  let Some(sp) = stream_opt else { return 0u64 }
+  let scoped s = unsafe { borrow_scoped(sp) }
+  s.write_queue_size
+}
+
+// --- TCP Exports ---
+
+pub export "C" fn uv_tcp_init_ex(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  handle_opt: Option[Ptr[mut UvTcp]],
+  flags: CUInt,
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(tp) = handle_opt else { return UV_EINVAL.to_i32() }
+  let domain = (flags & 0xFFu32).to_i32()
+  if domain != 0i32 and domain != AF_INET and domain != AF_INET6 {
+    return UV_EINVAL.to_i32()
+  }
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let Some(bptr) = loop_box_ptr(lp) else { return UV_EINVAL.to_i32() }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  let id = loop_init_handle(lb.core, UV_TCP, tp.addr())
+  let sidx = io_alloc_stream(lb.core.io, tp.addr())
+  handle_set_aux(lb.core, id, sidx.to_i32())
+  if domain != 0i32 {
+    let fd = ensure_tcp_socket(lb, sidx, domain)
+    if fd < 0i32 {
+      io_free_stream(lb.core.io, sidx)
+      return fd
+    }
+  }
+  let scoped t = unsafe { borrow_mut_scoped(tp) }
+  init_base_handle(lp_ptr, t.stream.base, UV_TCP, id)
+  t.stream.write_queue_size = 0u64
+  t.stream.alloc_cb = None
+  t.stream.read_cb = None
+  t.stream.connect_req = None
+  t.stream.shutdown_req = None
+  t.stream.connection_cb = None
+  sync_loop_fields(lp, lb)
+  0i32
+}
+
+pub export "C" fn uv_tcp_init(loop_opt: Option[Ptr[mut UvLoop]], handle_opt: Option[Ptr[mut UvTcp]]) -> CInt =
+  uv_tcp_init_ex(loop_opt, handle_opt, 0u32)
+
+pub export "C" fn uv_tcp_open(handle_opt: Option[Ptr[mut UvTcp]], sock: CInt) -> CInt {
+  let Some(tp) = handle_opt else { return UV_EINVAL.to_i32() }
+  if sock < 0i32 { return UV_EINVAL.to_i32() }
+  let sp = unsafe { tp.cast@[UvStream]() }
+  let Some(ctx) = stream_context(sp) else { return UV_EINVAL.to_i32() }
+  let Some(bptr) = unsafe { Ptr.from_addr@[LoopBox](ctx.box_addr) } else { return UV_EINVAL.to_i32() }
+  let sidx = ctx.idx
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  if sidx >= lb.core.io.streams.len { return UV_EINVAL.to_i32() }
+  if lb.core.io.streams[sidx].fd >= 0i32 { return -16i32 } // UV_EBUSY
+  if io_fd_exists(lb.core.io, sock) { return -17i32 } // UV_EEXIST
+  sys_prepare_socket(sock)
+  lb.core.io.streams[sidx].fd = sock
+  0i32
+}
+
+pub export "C" fn uv_tcp_nodelay(handle_opt: Option[Ptr[mut UvTcp]], enable: CInt) -> CInt {
+  let Some(tp) = handle_opt else { return UV_EINVAL.to_i32() }
+  let sp = unsafe { tp.cast@[UvStream]() }
+  let Some(ctx) = stream_context(sp) else { return UV_EINVAL.to_i32() }
+  let Some(bptr) = unsafe { Ptr.from_addr@[LoopBox](ctx.box_addr) } else { return UV_EINVAL.to_i32() }
+  let sidx = ctx.idx
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  if sidx >= lb.core.io.streams.len { return UV_EINVAL.to_i32() }
+  let on = if enable != 0i32 { 1i32 } else { 0i32 }
+  let fl = lb.core.io.streams[sidx].flags
+  lb.core.io.streams[sidx].flags = if on != 0i32 {
+    fl | STREAM_TCP_NODELAY
+  } else {
+    fl & (0xFFFF_FFFFu32 ^ STREAM_TCP_NODELAY)
+  }
+  let fd = lb.core.io.streams[sidx].fd
+  if fd >= 0i32 {
+    return sys_setsockopt_int(fd, IPPROTO_TCP, TCP_NODELAY, on)
+  }
+  0i32
+}
+
+pub export "C" fn uv_tcp_keepalive(handle_opt: Option[Ptr[mut UvTcp]], enable: CInt, delay: CUInt) -> CInt {
+  let Some(tp) = handle_opt else { return UV_EINVAL.to_i32() }
+  let sp = unsafe { tp.cast@[UvStream]() }
+  let Some(ctx) = stream_context(sp) else { return UV_EINVAL.to_i32() }
+  let Some(bptr) = unsafe { Ptr.from_addr@[LoopBox](ctx.box_addr) } else { return UV_EINVAL.to_i32() }
+  let sidx = ctx.idx
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  if sidx >= lb.core.io.streams.len { return UV_EINVAL.to_i32() }
+  let on = if enable != 0i32 { 1i32 } else { 0i32 }
+  let fl = lb.core.io.streams[sidx].flags
+  lb.core.io.streams[sidx].flags = if on != 0i32 {
+    fl | STREAM_TCP_KEEPALIVE
+  } else {
+    fl & (0xFFFF_FFFFu32 ^ STREAM_TCP_KEEPALIVE)
+  }
+  lb.core.io.streams[sidx].keepalive_delay = delay
+  let fd = lb.core.io.streams[sidx].fd
+  if fd >= 0i32 {
+    let r1 = sys_setsockopt_int(fd, SOL_SOCKET, SO_KEEPALIVE, on)
+    if r1 != 0i32 { return r1 }
+    if on != 0i32 and delay > 0u32 {
+      return sys_setsockopt_int(fd, IPPROTO_TCP, TCP_KEEPALIVE, delay.to_i32())
+    }
+  }
+  0i32
+}
+
+pub export "C" fn uv_tcp_simultaneous_accepts(_handle: Option[Ptr[mut UvTcp]], _enable: CInt) -> CInt = 0i32
+
+pub export "C" fn uv_tcp_bind(
+  handle_opt: Option[Ptr[mut UvTcp]],
+  addr_opt: Option[Ptr[CVoid]],
+  flags: CUInt,
+) -> CInt {
+  let Some(tp) = handle_opt else { return UV_EINVAL.to_i32() }
+  let Some(addr) = addr_opt else { return UV_EINVAL.to_i32() }
+  if (flags & 2u32) != 0u32 { return -45i32 } // UV_TCP_REUSEPORT -> UV_ENOTSUP on Darwin
+  if (flags & (0xFFFF_FFFFu32 ^ 1u32)) != 0u32 { return UV_EINVAL.to_i32() }
+  let fam = sockaddr_family(addr)
+  let alen = sockaddr_len_for_family(fam)
+  if alen == 0u32 { return UV_EINVAL.to_i32() }
+  if fam == AF_INET and (flags & 1u32) != 0u32 { return UV_EINVAL.to_i32() }
+  let sp = unsafe { tp.cast@[UvStream]() }
+  let Some(ctx) = stream_context(sp) else { return UV_EINVAL.to_i32() }
+  let Some(bptr) = unsafe { Ptr.from_addr@[LoopBox](ctx.box_addr) } else { return UV_EINVAL.to_i32() }
+  let sidx = ctx.idx
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  let fd = ensure_tcp_socket(lb, sidx, fam)
+  if fd < 0i32 { return fd }
+  let _ = sys_setsockopt_int(fd, SOL_SOCKET, SO_REUSEADDR, 1i32)
+  if fam == AF_INET6 {
+    let v6only = if (flags & 1u32) != 0u32 { 1i32 } else { 0i32 }
+    let _ = sys_setsockopt_int(fd, IPPROTO_IPV6, IPV6_V6ONLY, v6only)
+  }
+  sys_bind(fd, addr, alen)
+}
+
+pub export "C" fn uv_tcp_getsockname(
+  handle_opt: Option[Ptr[UvTcp]],
+  name_opt: Option[Ptr[mut CVoid]],
+  namelen_opt: Option[Ptr[mut CInt]],
+) -> CInt {
+  let Some(tp) = handle_opt else { return UV_EINVAL.to_i32() }
+  let Some(name) = name_opt else { return UV_EINVAL.to_i32() }
+  let Some(nlen_ptr) = namelen_opt else { return UV_EINVAL.to_i32() }
+  let (lp_ptr, id) = {
+    let scoped t = unsafe { borrow_scoped(tp) }
+    let Some(lp) = t.stream.base.loop_ptr else { return UV_EINVAL.to_i32() }
+    let Some(hid) = handle_id_of(t.stream.base) else { return UV_EINVAL.to_i32() }
+    (lp, hid)
+  }
+  let bptr = {
+    let scoped lp = unsafe { borrow_scoped(lp_ptr.as_const()) }
+    let Some(bp) = loop_box_ptr(lp) else { return UV_EINVAL.to_i32() }
+    bp
+  }
+  let fd = {
+    let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+    let sidx = handle_get_aux(lb.core, id).to_int()
+    if sidx >= 0 and sidx < lb.core.io.streams.len { lb.core.io.streams[sidx].fd } else { -1i32 }
+  }
+  if fd < 0i32 { return UV_EBADF.to_i32() }
+  let ulen: mut [U32; 1] = [unsafe { nlen_ptr.read() }.to_u32()]
+  let rc = sys_getsockname(fd, name, ulen.as_mut_ptr())
+  if rc == 0i32 { unsafe { nlen_ptr.write(ulen[0].to_i32()) } }
+  rc
+}
+
+pub export "C" fn uv_tcp_getpeername(
+  handle_opt: Option[Ptr[UvTcp]],
+  name_opt: Option[Ptr[mut CVoid]],
+  namelen_opt: Option[Ptr[mut CInt]],
+) -> CInt {
+  let Some(tp) = handle_opt else { return UV_EINVAL.to_i32() }
+  let Some(name) = name_opt else { return UV_EINVAL.to_i32() }
+  let Some(nlen_ptr) = namelen_opt else { return UV_EINVAL.to_i32() }
+  let (lp_ptr, id) = {
+    let scoped t = unsafe { borrow_scoped(tp) }
+    let Some(lp) = t.stream.base.loop_ptr else { return UV_EINVAL.to_i32() }
+    let Some(hid) = handle_id_of(t.stream.base) else { return UV_EINVAL.to_i32() }
+    (lp, hid)
+  }
+  let bptr = {
+    let scoped lp = unsafe { borrow_scoped(lp_ptr.as_const()) }
+    let Some(bp) = loop_box_ptr(lp) else { return UV_EINVAL.to_i32() }
+    bp
+  }
+  let fd = {
+    let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+    let sidx = handle_get_aux(lb.core, id).to_int()
+    if sidx >= 0 and sidx < lb.core.io.streams.len { lb.core.io.streams[sidx].fd } else { -1i32 }
+  }
+  if fd < 0i32 { return UV_EBADF.to_i32() }
+  let ulen: mut [U32; 1] = [unsafe { nlen_ptr.read() }.to_u32()]
+  let rc = sys_getpeername(fd, name, ulen.as_mut_ptr())
+  if rc == 0i32 { unsafe { nlen_ptr.write(ulen[0].to_i32()) } }
+  rc
+}
+
+pub export "C" fn uv_tcp_connect(
+  req_opt: Option[Ptr[mut UvConnect]],
+  handle_opt: Option[Ptr[mut UvTcp]],
+  addr_opt: Option[Ptr[CVoid]],
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvConnect], CInt) -> Unit],
+) -> CInt {
+  let Some(cp) = req_opt else { return UV_EINVAL.to_i32() }
+  let Some(tp) = handle_opt else { return UV_EINVAL.to_i32() }
+  let Some(addr) = addr_opt else { return UV_EINVAL.to_i32() }
+  let fam = sockaddr_family(addr)
+  let alen = sockaddr_len_for_family(fam)
+  if alen == 0u32 { return UV_EINVAL.to_i32() }
+  let sp = unsafe { tp.cast@[UvStream]() }
+  let Some(ctx) = stream_context(sp) else { return UV_EINVAL.to_i32() }
+  let Some(lp_ptr) = unsafe { Ptr.from_addr@[UvLoop](ctx.lp_addr) } else { return UV_EINVAL.to_i32() }
+  let Some(bptr) = unsafe { Ptr.from_addr@[LoopBox](ctx.box_addr) } else { return UV_EINVAL.to_i32() }
+  let id = ctx.id
+  let sidx = ctx.idx
+
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  if handle_is_closing(lb.core, id) or sidx >= lb.core.io.streams.len { return UV_EINVAL.to_i32() }
+  if lb.core.io.streams[sidx].connect_req_addr != 0u64 { return -37i32 } // UV_EALREADY
+
+  let fd = ensure_tcp_socket(lb, sidx, fam)
+  if fd < 0i32 { return fd }
+
+  {
+    let scoped c = unsafe { borrow_mut_scoped(cp) }
+    c.base.req_type = UV_CONNECT.to_i32()
+    c.cb = cb_opt
+    c.handle = Some(sp)
+  }
+
+  let rc = sys_connect(fd, addr, alen)
+  if rc == 0i32 {
+    lb.core.active_reqs = lb.core.active_reqs.wrapping_add(1)
+    io_push_done(lb.core.io, cp.addr(), id.idx, id.gen, REQ_KIND_CONNECT, 0i32)
+    sync_loop_fields(lp, lb)
+    return 0i32
+  }
+  if rc == UV_EINPROGRESS.to_i32() {
+    lb.core.io.streams[sidx].flags = lb.core.io.streams[sidx].flags | STREAM_CONNECTING
+    lb.core.io.streams[sidx].connect_req_addr = cp.addr()
+    lb.core.active_reqs = lb.core.active_reqs.wrapping_add(1)
+    io_start(lb.core.io, fd, id.idx, id.gen, UV_TCP, IO_WRITE)
+    sync_loop_fields(lp, lb)
+    return 0i32
+  }
+  // Synchronous loopback errors like ECONNREFUSED are delivered asynchronously in libuv
+  if rc == -61i32 {
+    lb.core.active_reqs = lb.core.active_reqs.wrapping_add(1)
+    io_push_done(lb.core.io, cp.addr(), id.idx, id.gen, REQ_KIND_CONNECT, rc)
+    sync_loop_fields(lp, lb)
+    return 0i32
+  }
+  rc
+}
+
+// --- Pipe (Unix Domain Socket) Exports ---
+
+pub export "C" fn uv_pipe_init(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  handle_opt: Option[Ptr[mut UvPipe]],
+  ipc: CInt,
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(pp) = handle_opt else { return UV_EINVAL.to_i32() }
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let Some(bptr) = loop_box_ptr(lp) else { return UV_EINVAL.to_i32() }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  let id = loop_init_handle(lb.core, UV_NAMED_PIPE, pp.addr())
+  let sidx = io_alloc_stream(lb.core.io, pp.addr())
+  handle_set_aux(lb.core, id, sidx.to_i32())
+  let scoped p = unsafe { borrow_mut_scoped(pp) }
+  init_base_handle(lp_ptr, p.stream.base, UV_NAMED_PIPE, id)
+  p.stream.write_queue_size = 0u64
+  p.stream.alloc_cb = None
+  p.stream.read_cb = None
+  p.stream.connect_req = None
+  p.stream.shutdown_req = None
+  p.stream.connection_cb = None
+  p.ipc = ipc
+  p.pipe_fname = None
+  sync_loop_fields(lp, lb)
+  0i32
+}
+
+pub export "C" fn uv_pipe_open(handle_opt: Option[Ptr[mut UvPipe]], fd: CInt) -> CInt {
+  let Some(pp) = handle_opt else { return UV_EINVAL.to_i32() }
+  if fd < 0i32 { return UV_EINVAL.to_i32() }
+  let sp = unsafe { pp.cast@[UvStream]() }
+  let Some(ctx) = stream_context(sp) else { return UV_EINVAL.to_i32() }
+  let Some(bptr) = unsafe { Ptr.from_addr@[LoopBox](ctx.box_addr) } else { return UV_EINVAL.to_i32() }
+  let sidx = ctx.idx
+  let _ = sys_set_nonblock(fd, true)
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  if sidx >= lb.core.io.streams.len { return UV_EINVAL.to_i32() }
+  lb.core.io.streams[sidx].fd = fd
+  0i32
+}
+
+fn fill_sockaddr_un(name: Ptr[CChar], namelen: Int) -> (CInt, SockAddrUn) {
+  let mut sa = SockAddrUn { sun_len: 0u8, sun_family: AF_UNIX.to_u8(), sun_path: [0u8; 104] }
+  if namelen <= 0 or namelen >= 104 {
+    return (UV_EINVAL.to_i32(), sa)
+  }
+  let path_buf: mut [U8; 104] = [0u8; 104]
+  let mut i = 0
+  while i < namelen and i < 103 {
+    path_buf[i] = unsafe { name.byte_offset(i).read() }.to_u8()
+    i += 1
+  }
+  path_buf[i] = 0u8
+  sa = SockAddrUn {
+    sun_len: (2 + namelen + 1).to_u8(),
+    sun_family: AF_UNIX.to_u8(),
+    sun_path: path_buf,
+  }
+  (0i32, sa)
+}
+
+pub export "C" fn uv_pipe_bind2(
+  handle_opt: Option[Ptr[mut UvPipe]],
+  name_opt: Option[Ptr[CChar]],
+  namelen: CSize,
+  _flags: CUInt,
+) -> CInt {
+  let Some(pp) = handle_opt else { return UV_EINVAL.to_i32() }
+  let Some(name) = name_opt else { return UV_EINVAL.to_i32() }
+  let nlen = namelen.to_int()
+  let (ok, sa_val) = fill_sockaddr_un(name, nlen)
+  if ok != 0i32 { return ok }
+  let sp = unsafe { pp.cast@[UvStream]() }
+  let Some(ctx) = stream_context(sp) else { return UV_EINVAL.to_i32() }
+  let Some(bptr) = unsafe { Ptr.from_addr@[LoopBox](ctx.box_addr) } else { return UV_EINVAL.to_i32() }
+  let sidx = ctx.idx
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  if sidx >= lb.core.io.streams.len { return UV_EINVAL.to_i32() }
+  let fd = if lb.core.io.streams[sidx].fd >= 0i32 {
+    lb.core.io.streams[sidx].fd + 0i32
+  } else {
+    let sfd = sys_socket(AF_UNIX, SOCK_STREAM, 0i32)
+    if sfd < 0i32 { return sfd }
+    lb.core.io.streams[sidx].fd = sfd
+    sfd
+  }
+  let sa: [SockAddrUn; 1] = [sa_val]
+  let rc = sys_bind(fd, unsafe { sa.as_ptr().cast@[CVoid]() }, (2 + nlen + 1).to_u32())
+  if rc == 0i32 {
+    let pvec: mut Vec[U8] = Vec.with_capacity(nlen + 1)
+    let mut i = 0
+    while i < nlen {
+      pvec.push(unsafe { name.byte_offset(i).read() }.to_u8())
+      i += 1
+    }
+    pvec.push(0u8)
+    lb.core.io.streams[sidx].pipe_path = pvec
+  }
+  rc
+}
+
+pub export "C" fn uv_pipe_bind(handle_opt: Option[Ptr[mut UvPipe]], name_opt: Option[Ptr[CChar]]) -> CInt {
+  let Some(name) = name_opt else { return UV_EINVAL.to_i32() }
+  let nlen = cstr_len(name, 104)
+  uv_pipe_bind2(handle_opt, Some(name), nlen.to_u64(), 0u32)
+}
+
+pub export "C" fn uv_pipe_connect2(
+  req_opt: Option[Ptr[mut UvConnect]],
+  handle_opt: Option[Ptr[mut UvPipe]],
+  name_opt: Option[Ptr[CChar]],
+  namelen: CSize,
+  _flags: CUInt,
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvConnect], CInt) -> Unit],
+) -> CInt {
+  let Some(cp) = req_opt else { return UV_EINVAL.to_i32() }
+  let Some(pp) = handle_opt else { return UV_EINVAL.to_i32() }
+  let Some(name) = name_opt else { return UV_EINVAL.to_i32() }
+  let nlen = namelen.to_int()
+  let (ok, sa_val) = fill_sockaddr_un(name, nlen)
+  let sp = unsafe { pp.cast@[UvStream]() }
+  let Some(ctx) = stream_context(sp) else { return UV_EINVAL.to_i32() }
+  let Some(lp_ptr) = unsafe { Ptr.from_addr@[UvLoop](ctx.lp_addr) } else { return UV_EINVAL.to_i32() }
+  let Some(bptr) = unsafe { Ptr.from_addr@[LoopBox](ctx.box_addr) } else { return UV_EINVAL.to_i32() }
+  let id = ctx.id
+  let sidx = ctx.idx
+
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  if handle_is_closing(lb.core, id) or sidx >= lb.core.io.streams.len { return UV_EINVAL.to_i32() }
+
+  {
+    let scoped c = unsafe { borrow_mut_scoped(cp) }
+    c.base.req_type = UV_CONNECT.to_i32()
+    c.cb = cb_opt
+    c.handle = Some(sp)
+  }
+
+  if ok != 0i32 {
+    lb.core.active_reqs = lb.core.active_reqs.wrapping_add(1)
+    io_push_done(lb.core.io, cp.addr(), id.idx, id.gen, REQ_KIND_CONNECT, ok)
+    sync_loop_fields(lp, lb)
+    return 0i32
+  }
+
+  let fd = if lb.core.io.streams[sidx].fd >= 0i32 {
+    lb.core.io.streams[sidx].fd + 0i32
+  } else {
+    let sfd = sys_socket(AF_UNIX, SOCK_STREAM, 0i32)
+    if sfd < 0i32 {
+      lb.core.active_reqs = lb.core.active_reqs.wrapping_add(1)
+      io_push_done(lb.core.io, cp.addr(), id.idx, id.gen, REQ_KIND_CONNECT, sfd)
+      sync_loop_fields(lp, lb)
+      return 0i32
+    }
+    lb.core.io.streams[sidx].fd = sfd
+    sfd
+  }
+
+  let sa: [SockAddrUn; 1] = [sa_val]
+  let rc = sys_connect(fd, unsafe { sa.as_ptr().cast@[CVoid]() }, (2 + nlen + 1).to_u32())
+  lb.core.active_reqs = lb.core.active_reqs.wrapping_add(1)
+  if rc == UV_EINPROGRESS.to_i32() {
+    lb.core.io.streams[sidx].flags = lb.core.io.streams[sidx].flags | STREAM_CONNECTING
+    lb.core.io.streams[sidx].connect_req_addr = cp.addr()
+    io_start(lb.core.io, fd, id.idx, id.gen, UV_NAMED_PIPE, IO_WRITE)
+  } else {
+    io_push_done(lb.core.io, cp.addr(), id.idx, id.gen, REQ_KIND_CONNECT, rc)
+  }
+  sync_loop_fields(lp, lb)
+  0i32
+}
+
+pub export "C" fn uv_pipe_connect(
+  req_opt: Option[Ptr[mut UvConnect]],
+  handle_opt: Option[Ptr[mut UvPipe]],
+  name_opt: Option[Ptr[CChar]],
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvConnect], CInt) -> Unit],
+) {
+  let Some(name) = name_opt else { return }
+  let nlen = cstr_len(name, 104)
+  let _ = uv_pipe_connect2(req_opt, handle_opt, Some(name), nlen.to_u64(), 0u32, cb_opt)
+}
+
+pub export "C" fn uv_pipe_getsockname(
+  handle_opt: Option[Ptr[UvPipe]],
+  buf_opt: Option[Ptr[mut CChar]],
+  size_opt: Option[Ptr[mut CSize]],
+) -> CInt {
+  let Some(pp) = handle_opt else { return UV_EINVAL.to_i32() }
+  let Some(sz_ptr) = size_opt else { return UV_EINVAL.to_i32() }
+  let (lp_ptr, id) = {
+    let scoped p = unsafe { borrow_scoped(pp) }
+    let Some(lp) = p.stream.base.loop_ptr else { return UV_EINVAL.to_i32() }
+    let Some(hid) = handle_id_of(p.stream.base) else { return UV_EINVAL.to_i32() }
+    (lp, hid)
+  }
+  let bptr = {
+    let scoped lp = unsafe { borrow_scoped(lp_ptr.as_const()) }
+    let Some(bp) = loop_box_ptr(lp) else { return UV_EINVAL.to_i32() }
+    bp
+  }
+  let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+  let sidx = handle_get_aux(lb.core, id).to_int()
+  if sidx < 0 or sidx >= lb.core.io.streams.len { return UV_EBADF.to_i32() }
+  let plen = lb.core.io.streams[sidx].pipe_path.len
+  if plen == 0 { return UV_EBADF.to_i32() }
+  let str_len = (plen - 1).to_u64()
+  let cap = unsafe { sz_ptr.read() }
+  if cap < plen.to_u64() {
+    unsafe { sz_ptr.write(plen.to_u64()) }
+    return UV_ENOBUFS.to_i32()
+  }
+  let Some(dst) = buf_opt else { return UV_EINVAL.to_i32() }
+  let mut i = 0
+  while i < plen {
+    unsafe { dst.byte_offset(i).write(lb.core.io.streams[sidx].pipe_path[i].to_i8()) }
+    i += 1
+  }
+  unsafe { sz_ptr.write(str_len) }
+  0i32
+}
+
+pub export "C" fn uv_pipe_pending_instances(_h: Option[Ptr[mut UvPipe]], _count: CInt) {}
+pub export "C" fn uv_pipe_pending_count(_h: Option[Ptr[mut UvPipe]]) -> CInt = 0i32
+pub export "C" fn uv_pipe_pending_type(_h: Option[Ptr[mut UvPipe]]) -> CInt = 0i32
+
+pub export "C" fn uv_pipe(fds_opt: Option[Ptr[mut CInt]], read_flags: CInt, write_flags: CInt) -> CInt {
+  let Some(fds) = fds_opt else { return UV_EINVAL.to_i32() }
+  let (rc, rfd, wfd) = sys_pipe_pair(read_flags, write_flags)
+  if rc != 0i32 { return rc }
+  unsafe {
+    fds.offset(0).write(rfd)
+    fds.offset(1).write(wfd)
+  }
+  0i32
+}
+
+// --- UDP Exports ---
+
+pub export "C" fn uv_udp_init_ex(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  handle_opt: Option[Ptr[mut UvUdp]],
+  flags: CUInt,
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(up) = handle_opt else { return UV_EINVAL.to_i32() }
+  let domain = (flags & 0xFFu32).to_i32()
+  if domain != 0i32 and domain != AF_INET and domain != AF_INET6 {
+    return UV_EINVAL.to_i32()
+  }
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let Some(bptr) = loop_box_ptr(lp) else { return UV_EINVAL.to_i32() }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  let id = loop_init_handle(lb.core, UV_UDP, up.addr())
+  let uidx = io_alloc_udp(lb.core.io, up.addr())
+  handle_set_aux(lb.core, id, uidx.to_i32())
+  if domain != 0i32 {
+    let fd = ensure_udp_socket(lb, uidx, domain)
+    if fd < 0i32 {
+      io_free_udp(lb.core.io, uidx)
+      return fd
+    }
+  }
+  let scoped u = unsafe { borrow_mut_scoped(up) }
+  init_base_handle(lp_ptr, u.base, UV_UDP, id)
+  u.send_queue_size = 0u64
+  u.send_queue_count = 0u64
+  u.alloc_cb = None
+  u.recv_cb = None
+  sync_loop_fields(lp, lb)
+  0i32
+}
+
+pub export "C" fn uv_udp_init(loop_opt: Option[Ptr[mut UvLoop]], handle_opt: Option[Ptr[mut UvUdp]]) -> CInt =
+  uv_udp_init_ex(loop_opt, handle_opt, 0u32)
+
+pub export "C" fn uv_udp_open(handle_opt: Option[Ptr[mut UvUdp]], sock: CInt) -> CInt {
+  let Some(up) = handle_opt else { return UV_EINVAL.to_i32() }
+  if sock < 0i32 { return UV_EINVAL.to_i32() }
+  let Some(ctx) = udp_context(up) else { return UV_EINVAL.to_i32() }
+  let Some(bptr) = unsafe { Ptr.from_addr@[LoopBox](ctx.box_addr) } else { return UV_EINVAL.to_i32() }
+  let uidx = ctx.idx
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  if uidx >= lb.core.io.udps.len { return UV_EINVAL.to_i32() }
+  if lb.core.io.udps[uidx].fd >= 0i32 { return -16i32 } // UV_EBUSY
+  if io_fd_exists(lb.core.io, sock) { return -17i32 } // UV_EEXIST
+  sys_prepare_socket(sock)
+  lb.core.io.udps[uidx].fd = sock
+  0i32
+}
+
+pub export "C" fn uv_udp_bind(
+  handle_opt: Option[Ptr[mut UvUdp]],
+  addr_opt: Option[Ptr[CVoid]],
+  flags: CUInt,
+) -> CInt {
+  let Some(up) = handle_opt else { return UV_EINVAL.to_i32() }
+  let Some(addr) = addr_opt else { return UV_EINVAL.to_i32() }
+  if (flags & 64u32) != 0u32 { return -45i32 } // UV_UDP_REUSEPORT -> UV_ENOTSUP on Darwin
+  let fam = sockaddr_family(addr)
+  let alen = sockaddr_len_for_family(fam)
+  if alen == 0u32 { return UV_EINVAL.to_i32() }
+  if fam == AF_INET and (flags & 1u32) != 0u32 { return UV_EINVAL.to_i32() }
+  let Some(ctx) = udp_context(up) else { return UV_EINVAL.to_i32() }
+  let Some(bptr) = unsafe { Ptr.from_addr@[LoopBox](ctx.box_addr) } else { return UV_EINVAL.to_i32() }
+  let uidx = ctx.idx
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  let fd = ensure_udp_socket(lb, uidx, fam)
+  if fd < 0i32 { return fd }
+  if (flags & 4u32) != 0u32 {
+    let _ = sys_setsockopt_int(fd, SOL_SOCKET, SO_REUSEADDR, 1i32)
+    let _ = sys_setsockopt_int(fd, SOL_SOCKET, SO_REUSEPORT, 1i32)
+  }
+  if fam == AF_INET6 {
+    let v6only = if (flags & 1u32) != 0u32 { 1i32 } else { 0i32 }
+    let _ = sys_setsockopt_int(fd, IPPROTO_IPV6, IPV6_V6ONLY, v6only)
+  }
+  let rc = sys_bind(fd, addr, alen)
+  if rc == 0i32 and uidx < lb.core.io.udps.len {
+    lb.core.io.udps[uidx].flags = lb.core.io.udps[uidx].flags | UDP_BOUND
+  }
+  rc
+}
+
+pub export "C" fn uv_udp_connect(handle_opt: Option[Ptr[mut UvUdp]], addr_opt: Option[Ptr[CVoid]]) -> CInt {
+  let Some(up) = handle_opt else { return UV_EINVAL.to_i32() }
+  let Some(ctx) = udp_context(up) else { return UV_EINVAL.to_i32() }
+  let Some(bptr) = unsafe { Ptr.from_addr@[LoopBox](ctx.box_addr) } else { return UV_EINVAL.to_i32() }
+  let uidx = ctx.idx
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  if uidx >= lb.core.io.udps.len { return UV_EINVAL.to_i32() }
+  let Some(addr) = addr_opt else {
+    // Disconnect
+    if (lb.core.io.udps[uidx].flags & UDP_CONNECTED) == 0u32 { return UV_ENOTCONN.to_i32() }
+    let fd = lb.core.io.udps[uidx].fd
+    if fd < 0i32 { return UV_ENOTCONN.to_i32() }
+    let unspec: [U8; 16] = [0u8; 16]
+    let _ = sys_connect(fd, unsafe { unspec.as_ptr().cast@[CVoid]() }, 16u32)
+    lb.core.io.udps[uidx].flags = lb.core.io.udps[uidx].flags & (0xFFFF_FFFFu32 ^ UDP_CONNECTED)
+    return 0i32
+  }
+  if (lb.core.io.udps[uidx].flags & UDP_CONNECTED) != 0u32 { return -56i32 } // UV_EISCONN
+  let fam = sockaddr_family(addr)
+  let alen = sockaddr_len_for_family(fam)
+  if alen == 0u32 { return UV_EINVAL.to_i32() }
+  let fd = ensure_udp_socket(lb, uidx, fam)
+  if fd < 0i32 { return fd }
+  let rc = sys_connect(fd, addr, alen)
+  if rc == 0i32 {
+    lb.core.io.udps[uidx].flags = lb.core.io.udps[uidx].flags | UDP_CONNECTED
+  }
+  rc
+}
+
+pub export "C" fn uv_udp_getsockname(
+  handle_opt: Option[Ptr[UvUdp]],
+  name_opt: Option[Ptr[mut CVoid]],
+  namelen_opt: Option[Ptr[mut CInt]],
+) -> CInt {
+  let Some(up) = handle_opt else { return UV_EINVAL.to_i32() }
+  let Some(name) = name_opt else { return UV_EINVAL.to_i32() }
+  let Some(nlen_ptr) = namelen_opt else { return UV_EINVAL.to_i32() }
+  let (lp_ptr, id) = {
+    let scoped u = unsafe { borrow_scoped(up) }
+    let Some(lp) = u.base.loop_ptr else { return UV_EINVAL.to_i32() }
+    let Some(hid) = handle_id_of(u.base) else { return UV_EINVAL.to_i32() }
+    (lp, hid)
+  }
+  let bptr = {
+    let scoped lp = unsafe { borrow_scoped(lp_ptr.as_const()) }
+    let Some(bp) = loop_box_ptr(lp) else { return UV_EINVAL.to_i32() }
+    bp
+  }
+  let fd = {
+    let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+    let uidx = handle_get_aux(lb.core, id).to_int()
+    if uidx >= 0 and uidx < lb.core.io.udps.len { lb.core.io.udps[uidx].fd } else { -1i32 }
+  }
+  if fd < 0i32 { return UV_EBADF.to_i32() }
+  let ulen: mut [U32; 1] = [unsafe { nlen_ptr.read() }.to_u32()]
+  let rc = sys_getsockname(fd, name, ulen.as_mut_ptr())
+  if rc == 0i32 { unsafe { nlen_ptr.write(ulen[0].to_i32()) } }
+  rc
+}
+
+pub export "C" fn uv_udp_getpeername(
+  handle_opt: Option[Ptr[UvUdp]],
+  name_opt: Option[Ptr[mut CVoid]],
+  namelen_opt: Option[Ptr[mut CInt]],
+) -> CInt {
+  let Some(up) = handle_opt else { return UV_EINVAL.to_i32() }
+  let Some(name) = name_opt else { return UV_EINVAL.to_i32() }
+  let Some(nlen_ptr) = namelen_opt else { return UV_EINVAL.to_i32() }
+  let (lp_ptr, id) = {
+    let scoped u = unsafe { borrow_scoped(up) }
+    let Some(lp) = u.base.loop_ptr else { return UV_EINVAL.to_i32() }
+    let Some(hid) = handle_id_of(u.base) else { return UV_EINVAL.to_i32() }
+    (lp, hid)
+  }
+  let bptr = {
+    let scoped lp = unsafe { borrow_scoped(lp_ptr.as_const()) }
+    let Some(bp) = loop_box_ptr(lp) else { return UV_EINVAL.to_i32() }
+    bp
+  }
+  let fd = {
+    let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+    let uidx = handle_get_aux(lb.core, id).to_int()
+    if uidx >= 0 and uidx < lb.core.io.udps.len { lb.core.io.udps[uidx].fd } else { -1i32 }
+  }
+  if fd < 0i32 { return UV_EBADF.to_i32() }
+  let ulen: mut [U32; 1] = [unsafe { nlen_ptr.read() }.to_u32()]
+  let rc = sys_getpeername(fd, name, ulen.as_mut_ptr())
+  if rc == 0i32 { unsafe { nlen_ptr.write(ulen[0].to_i32()) } }
+  rc
+}
+
+pub export "C" fn uv_udp_recv_start(
+  handle_opt: Option[Ptr[mut UvUdp]],
+  alloc_cb: imm Option[extern "C" fn(Ptr[mut UvHandle], CSize, Ptr[mut UvBuf]) -> Unit],
+  recv_cb: imm Option[extern "C" fn(Ptr[mut UvUdp], CSSize, Ptr[UvBuf], Option[Ptr[CVoid]], CUInt) -> Unit],
+) -> CInt {
+  let Some(up) = handle_opt else { return UV_EINVAL.to_i32() }
+  if alloc_cb.is_none() or recv_cb.is_none() { return UV_EINVAL.to_i32() }
+  let Some(ctx) = udp_context(up) else { return UV_EINVAL.to_i32() }
+  let Some(lp_ptr) = unsafe { Ptr.from_addr@[UvLoop](ctx.lp_addr) } else { return UV_EINVAL.to_i32() }
+  let Some(bptr) = unsafe { Ptr.from_addr@[LoopBox](ctx.box_addr) } else { return UV_EINVAL.to_i32() }
+  let id = ctx.id
+  let uidx = ctx.idx
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  if handle_is_closing(lb.core, id) or uidx >= lb.core.io.udps.len { return UV_EINVAL.to_i32() }
+  let fl = lb.core.io.udps[uidx].flags
+  if (fl & UDP_RECVING) != 0u32 { return -37i32 } // UV_EALREADY
+  let fd = ensure_udp_socket(lb, uidx, AF_INET)
+  if fd < 0i32 { return fd }
+  {
+    let scoped u = unsafe { borrow_mut_scoped(up) }
+    u.alloc_cb = alloc_cb
+    u.recv_cb = recv_cb
+  }
+  lb.core.io.udps[uidx].flags = fl | UDP_RECVING
+  io_start(lb.core.io, fd, id.idx, id.gen, UV_UDP, IO_READ)
+  handle_start_active(lb.core, id)
+  {
+    let scoped u = unsafe { borrow_mut_scoped(up) }
+    u.base.flags = handle_flags(lb.core, id)
+  }
+  sync_loop_fields(lp, lb)
+  0i32
+}
+
+pub export "C" fn uv_udp_recv_stop(handle_opt: Option[Ptr[mut UvUdp]]) -> CInt {
+  let Some(up) = handle_opt else { return UV_EINVAL.to_i32() }
+  let Some(ctx) = udp_context(up) else { return 0i32 }
+  let Some(lp_ptr) = unsafe { Ptr.from_addr@[UvLoop](ctx.lp_addr) } else { return UV_EINVAL.to_i32() }
+  let Some(bptr) = unsafe { Ptr.from_addr@[LoopBox](ctx.box_addr) } else { return UV_EINVAL.to_i32() }
+  let id = ctx.id
+  let uidx = ctx.idx
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  if uidx >= lb.core.io.udps.len { return 0i32 }
+  let fl = lb.core.io.udps[uidx].flags
+  if (fl & UDP_RECVING) == 0u32 { return 0i32 }
+  lb.core.io.udps[uidx].flags = fl & (0xFFFF_FFFFu32 ^ UDP_RECVING)
+  let fd = lb.core.io.udps[uidx].fd
+  if fd >= 0i32 { io_stop(lb.core.io, fd, IO_READ) }
+  handle_stop_active(lb.core, id)
+  {
+    let scoped u = unsafe { borrow_mut_scoped(up) }
+    u.base.flags = handle_flags(lb.core, id)
+  }
+  sync_loop_fields(lp, lb)
+  0i32
+}
+
+pub export "C" fn uv_udp_try_send(
+  handle_opt: Option[Ptr[mut UvUdp]],
+  bufs_opt: Option[Ptr[UvBuf]],
+  nbufs: CUInt,
+  addr_opt: Option[Ptr[CVoid]],
+) -> CInt {
+  let Some(up) = handle_opt else { return UV_EINVAL.to_i32() }
+  let Some(bufs) = bufs_opt else { return UV_EINVAL.to_i32() }
+  let nb = nbufs.to_int()
+  if nb <= 0 { return UV_EINVAL.to_i32() }
+  let Some(ctx) = udp_context(up) else { return UV_EINVAL.to_i32() }
+  let Some(bptr) = unsafe { Ptr.from_addr@[LoopBox](ctx.box_addr) } else { return UV_EINVAL.to_i32() }
+  let uidx = ctx.idx
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  if uidx >= lb.core.io.udps.len { return UV_EINVAL.to_i32() }
+  if lb.core.io.udps[uidx].send_head < lb.core.io.udps[uidx].send_queue.len {
+    return UV_EAGAIN.to_i32()
+  }
+  let (fam, alen) = match addr_opt {
+    Some(ap) => {
+      let f = sockaddr_family(ap)
+      (f, sockaddr_len_for_family(f))
+    }
+    None => (AF_INET, 0u32),
+  }
+  let fd = ensure_udp_socket(lb, uidx, fam)
+  if fd < 0i32 { return fd }
+  if nb == 1 {
+    let b = unsafe { bufs.offset(0).read() }
+    let empty_dummy: [U8; 1] = [0u8]
+    let send_ptr = match b.base {
+      Some(base) => unsafe { base.as_const().cast@[CVoid]() },
+      None => {
+        if b.len == 0u64 {
+          unsafe { empty_dummy.as_ptr().cast@[CVoid]() }
+        } else {
+          return UV_EFAULT.to_i32()
+        }
+      }
+    }
+    return sys_sendto_raw(fd, send_ptr, b.len, addr_opt, alen).to_i32()
+  }
+  let tmp: mut Vec[U8] = []
+  let mut i = 0
+  while i < nb {
+    let b = unsafe { bufs.offset(i).read() }
+    match b.base {
+      Some(p) => {
+        let mut k = 0
+        let bl = b.len.to_int()
+        while k < bl {
+          tmp.push(unsafe { p.byte_offset(k).read() }.to_u8())
+          k += 1
+        }
+      }
+      None => {}
+    }
+    i += 1
+  }
+  sys_sendto_raw(fd, unsafe { tmp.as_ptr().cast@[CVoid]() }, tmp.len.to_u64(), addr_opt, alen).to_i32()
+}
+
+pub export "C" fn uv_udp_send(
+  req_opt: Option[Ptr[mut UvUdpSend]],
+  handle_opt: Option[Ptr[mut UvUdp]],
+  bufs_opt: Option[Ptr[UvBuf]],
+  nbufs: CUInt,
+  addr_opt: Option[Ptr[CVoid]],
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvUdpSend], CInt) -> Unit],
+) -> CInt {
+  let Some(usp) = req_opt else { return UV_EINVAL.to_i32() }
+  let Some(up) = handle_opt else { return UV_EINVAL.to_i32() }
+  let Some(bufs) = bufs_opt else { return UV_EINVAL.to_i32() }
+  let nb = nbufs.to_int()
+  if nb <= 0 { return UV_EINVAL.to_i32() }
+  let Some(ctx) = udp_context(up) else { return UV_EINVAL.to_i32() }
+  let Some(lp_ptr) = unsafe { Ptr.from_addr@[UvLoop](ctx.lp_addr) } else { return UV_EINVAL.to_i32() }
+  let Some(bptr) = unsafe { Ptr.from_addr@[LoopBox](ctx.box_addr) } else { return UV_EINVAL.to_i32() }
+  let id = ctx.id
+  let uidx = ctx.idx
+
+  {
+    let scoped us = unsafe { borrow_mut_scoped(usp) }
+    us.base.req_type = UV_UDP_SEND.to_i32()
+    us.handle = Some(up)
+    us.cb = cb_opt
+  }
+
+  let (fam, alen) = match addr_opt {
+    Some(ap) => {
+      let f = sockaddr_family(ap)
+      (f, sockaddr_len_for_family(f))
+    }
+    None => (AF_INET, 0u32),
+  }
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  if handle_is_closing(lb.core, id) or uidx >= lb.core.io.udps.len { return UV_EINVAL.to_i32() }
+  let is_conn = (lb.core.io.udps[uidx].flags & UDP_CONNECTED) != 0u32
+  if is_conn and addr_opt.is_some() { return -56i32 } // UV_EISCONN
+  if not is_conn and addr_opt.is_none() { return -39i32 } // UV_EDESTADDRREQ
+  let fd = ensure_udp_socket(lb, uidx, fam)
+  if fd < 0i32 { return fd }
+
+  let empty_q = lb.core.io.udps[uidx].send_head >= lb.core.io.udps[uidx].send_queue.len
+  if empty_q and nb == 1 {
+    let b = unsafe { bufs.offset(0).read() }
+    let empty_dummy: [U8; 1] = [0u8]
+    let send_ptr = match b.base {
+      Some(base) => unsafe { base.as_const().cast@[CVoid]() },
+      None => {
+        if b.len == 0u64 {
+          unsafe { empty_dummy.as_ptr().cast@[CVoid]() }
+        } else {
+          return UV_EFAULT.to_i32()
+        }
+      }
+    }
+    let n = sys_sendto_raw(fd, send_ptr, b.len, addr_opt, alen)
+    if n != UV_EAGAIN.to_i64() {
+      let st = if n >= 0i64 { 0i32 } else { n.to_i32() }
+      lb.core.active_reqs = lb.core.active_reqs.wrapping_add(1)
+      io_push_done(lb.core.io, usp.addr(), id.idx, id.gen, REQ_KIND_UDP_SEND, st)
+      sync_loop_fields(lp, lb)
+      return 0i32
+    }
+  }
+
+  // Enqueue datagram for IO_WRITE delivery
+  let rbufs: iso Vec[RawBuf] = Vec.with_capacity(nb)
+  let mut tot = 0u64
+  let mut i = 0
+  while i < nb {
+    let b = unsafe { bufs.offset(i).read() }
+    let ba = match b.base { Some(p) => p.addr(), None => 0u64 }
+    rbufs.push(RawBuf { base: ba, len: b.len })
+    tot = tot.wrapping_add(b.len)
+    i += 1
+  }
+  let abytes: iso Vec[U8] = Vec.with_capacity(alen.to_int())
+  match addr_opt {
+    Some(ap) => {
+      let mut j = 0
+      let al = alen.to_int()
+      while j < al {
+        abytes.push(unsafe { ap.cast@[U8]().byte_offset(j).read() })
+        j += 1
+      }
+    }
+    None => {}
+  }
+  lb.core.io.udps[uidx].send_queue.push(UdpSendState {
+    req_addr: usp.addr(),
+    bufs: rbufs,
+    total_len: tot,
+    addr_bytes: abytes,
+  })
+  lb.core.io.udps[uidx].send_queue_size = lb.core.io.udps[uidx].send_queue_size.wrapping_add(tot)
+  lb.core.io.udps[uidx].send_queue_count = lb.core.io.udps[uidx].send_queue_count.wrapping_add(1u64)
+  lb.core.active_reqs = lb.core.active_reqs.wrapping_add(1)
+  {
+    let scoped u = unsafe { borrow_mut_scoped(up) }
+    u.send_queue_size = lb.core.io.udps[uidx].send_queue_size
+    u.send_queue_count = lb.core.io.udps[uidx].send_queue_count
+  }
+  io_start(lb.core.io, fd, id.idx, id.gen, UV_UDP, IO_WRITE)
+  sync_loop_fields(lp, lb)
+  0i32
+}
+
+pub export "C" fn uv_udp_get_send_queue_size(handle_opt: Option[Ptr[UvUdp]]) -> CSize {
+  let Some(up) = handle_opt else { return 0u64 }
+  let scoped u = unsafe { borrow_scoped(up) }
+  u.send_queue_size
+}
+
+pub export "C" fn uv_udp_get_send_queue_count(handle_opt: Option[Ptr[UvUdp]]) -> CSize {
+  let Some(up) = handle_opt else { return 0u64 }
+  let scoped u = unsafe { borrow_scoped(up) }
+  u.send_queue_count
+}
+
+pub export "C" fn uv_udp_set_broadcast(handle_opt: Option[Ptr[mut UvUdp]], on: CInt) -> CInt {
+  let Some(up) = handle_opt else { return UV_EINVAL.to_i32() }
+  let Some(ctx) = udp_context(up) else { return UV_EINVAL.to_i32() }
+  let Some(bptr) = unsafe { Ptr.from_addr@[LoopBox](ctx.box_addr) } else { return UV_EINVAL.to_i32() }
+  let uidx = ctx.idx
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  let fd = ensure_udp_socket(lb, uidx, AF_INET)
+  if fd < 0i32 { return fd }
+  sys_setsockopt_int(fd, SOL_SOCKET, SO_BROADCAST, if on != 0i32 { 1i32 } else { 0i32 })
+}
+
+pub export "C" fn uv_udp_set_ttl(handle_opt: Option[Ptr[mut UvUdp]], ttl: CInt) -> CInt {
+  let Some(up) = handle_opt else { return UV_EINVAL.to_i32() }
+  if ttl < 1i32 or ttl > 255i32 { return UV_EINVAL.to_i32() }
+  let Some(ctx) = udp_context(up) else { return UV_EINVAL.to_i32() }
+  let Some(bptr) = unsafe { Ptr.from_addr@[LoopBox](ctx.box_addr) } else { return UV_EINVAL.to_i32() }
+  let uidx = ctx.idx
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  let fd = ensure_udp_socket(lb, uidx, AF_INET)
+  if fd < 0i32 { return fd }
+  sys_setsockopt_int(fd, IPPROTO_IP, IP_TTL, ttl)
+}
+
+// --- Poll Exports ---
+
+pub export "C" fn uv_poll_init(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  handle_opt: Option[Ptr[mut UvPoll]],
+  fd: CInt,
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(pp) = handle_opt else { return UV_EINVAL.to_i32() }
+  if fd < 0i32 { return UV_EBADF.to_i32() }
+  let nb_rc = sys_set_nonblock(fd, true)
+  if nb_rc != 0i32 { return nb_rc }
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let Some(bptr) = loop_box_ptr(lp) else { return UV_EINVAL.to_i32() }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  let id = loop_init_handle(lb.core, UV_POLL, pp.addr())
+  handle_set_aux(lb.core, id, fd)
+  let scoped p = unsafe { borrow_mut_scoped(pp) }
+  init_base_handle(lp_ptr, p.base, UV_POLL, id)
+  p.poll_cb = None
+  sync_loop_fields(lp, lb)
+  0i32
+}
+
+pub export "C" fn uv_poll_init_socket(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  handle_opt: Option[Ptr[mut UvPoll]],
+  socket: CInt,
+) -> CInt = uv_poll_init(loop_opt, handle_opt, socket)
+
+pub export "C" fn uv_poll_start(
+  handle_opt: Option[Ptr[mut UvPoll]],
+  events: CInt,
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvPoll], CInt, CInt) -> Unit],
+) -> CInt {
+  let Some(pp) = handle_opt else { return UV_EINVAL.to_i32() }
+  if cb_opt.is_none() { return UV_EINVAL.to_i32() }
+  let (lp_ptr, id) = {
+    let scoped p = unsafe { borrow_scoped(pp.as_const()) }
+    let Some(lp) = p.base.loop_ptr else { return UV_EINVAL.to_i32() }
+    let Some(hid) = handle_id_of(p.base) else { return UV_EINVAL.to_i32() }
+    (lp, hid)
+  }
+  let bptr = {
+    let scoped lp = unsafe { borrow_scoped(lp_ptr.as_const()) }
+    let Some(bp) = loop_box_ptr(lp) else { return UV_EINVAL.to_i32() }
+    bp
+  }
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  if handle_is_closing(lb.core, id) { return UV_EINVAL.to_i32() }
+  let fd = handle_get_aux(lb.core, id)
+  if fd < 0i32 { return UV_EBADF.to_i32() }
+  match io_lookup_fd(lb.core.io, fd) {
+    Some(existing_w) => {
+      if existing_w.slot_idx.to_int() != id.idx or existing_w.slot_gen.to_int() != id.gen {
+        return -17i32 // UV_EEXIST: another handle already polls this fd
+      }
+    }
+    None => {}
+  }
+  let ev_mask = events.to_u32() & (IO_READ | IO_WRITE | IO_DISCONNECT)
+  io_stop(lb.core.io, fd, IO_READ | IO_WRITE | IO_DISCONNECT)
+  if ev_mask != 0u32 {
+    io_start(lb.core.io, fd, id.idx, id.gen, UV_POLL, ev_mask)
+    handle_start_active(lb.core, id)
+  } else {
+    handle_stop_active(lb.core, id)
+  }
+  {
+    let scoped p = unsafe { borrow_mut_scoped(pp) }
+    p.poll_cb = cb_opt
+    p.base.flags = handle_flags(lb.core, id)
+  }
+  sync_loop_fields(lp, lb)
+  0i32
+}
+
+pub export "C" fn uv_poll_stop(handle_opt: Option[Ptr[mut UvPoll]]) -> CInt {
+  let Some(pp) = handle_opt else { return UV_EINVAL.to_i32() }
+  let (lp_ptr, id) = {
+    let scoped p = unsafe { borrow_scoped(pp.as_const()) }
+    let Some(lp) = p.base.loop_ptr else { return 0i32 }
+    let Some(hid) = handle_id_of(p.base) else { return 0i32 }
+    (lp, hid)
+  }
+  let bptr = {
+    let scoped lp = unsafe { borrow_scoped(lp_ptr.as_const()) }
+    let Some(bp) = loop_box_ptr(lp) else { return 0i32 }
+    bp
+  }
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  let fd = handle_get_aux(lb.core, id)
+  if fd >= 0i32 {
+    io_stop(lb.core.io, fd, IO_READ | IO_WRITE | IO_DISCONNECT)
+    match io_lookup_fd(lb.core.io, fd) {
+      Some(existing_w) => {
+        if existing_w.slot_idx.to_int() == id.idx and existing_w.slot_gen.to_int() == id.gen {
+          io_close_fd(lb.core.io, fd)
+        }
+      }
+      None => {}
+    }
+  }
+  handle_stop_active(lb.core, id)
+  {
+    let scoped p = unsafe { borrow_mut_scoped(pp) }
+    p.base.flags = handle_flags(lb.core, id)
+  }
+  sync_loop_fields(lp, lb)
+  0i32
+}

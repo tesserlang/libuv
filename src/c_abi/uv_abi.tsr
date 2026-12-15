@@ -1,0 +1,1643 @@
+/// Quarantined stock `<uv.h>` drop-in C ABI layer for `tesser-uv`.
+/// Matches libuv v1.50.0 Darwin arm64 struct layouts, sizes, and field offsets.
+/// Manifest budget: `allow_unsafe = true`, `allow_extern = []`.
+mod uv.c_abi
+
+use std.ffi.{
+  CChar,
+  CInt,
+  CSize,
+  CUInt,
+  CVoid,
+  Ptr,
+  borrow_mut_scoped,
+  borrow_scoped,
+  from_raw,
+  into_raw,
+  offset_of,
+  size_of,
+}
+use uv.c_types.{
+  DoneWork,
+  LoopBox,
+  UvAsync,
+  UvBuf,
+  UvConnect,
+  UvFs,
+  UvGetAddrInfo,
+  UvGetNameInfo,
+  UvHandle,
+  UvHook,
+  UvLoop,
+  UvPipe,
+  UvPoll,
+  UvProcess,
+  UvReq,
+  UvShutdown,
+  UvSignal,
+  UvStream,
+  UvTcp,
+  UvTimer,
+  UvTimespec64,
+  UvTty,
+  UvUdp,
+  UvUdpSend,
+  UvWork,
+  UvWrite,
+  WorkSync,
+  handle_id_of,
+  init_base_handle,
+  is_loop_alive,
+  loop_box_ptr,
+  sync_loop_fields,
+}
+use uv.core.io_state.{io_collect_changes, io_has_done}
+use uv.net_abi.{close_io_handle, dispatch_io_events, run_pending_io_reqs}
+use uv.sys_ext_abi.{close_ext_handle}
+use uv.core.types.{
+  DispatchItem,
+  FLAG_ACTIVE,
+  FLAG_CLOSED,
+  FLAG_CLOSING,
+  FLAG_REF,
+  HandleId,
+  MAGIC_UV_HANDLE,
+  MAGIC_UV_LOOP,
+  MAGIC_UV_REQ,
+  UV_ASYNC,
+  UV_CHECK,
+  UV_CONNECT,
+  UV_EACCES,
+  UV_EADDRINUSE,
+  UV_EADDRNOTAVAIL,
+  UV_EAGAIN,
+  UV_EALREADY,
+  UV_EBADF,
+  UV_EBUSY,
+  UV_ECANCELED,
+  UV_ECONNREFUSED,
+  UV_ECONNRESET,
+  UV_EEXIST,
+  UV_EFAULT,
+  UV_EINPROGRESS,
+  UV_EINTR,
+  UV_EINVAL,
+  UV_EIO,
+  UV_EISCONN,
+  UV_EISDIR,
+  UV_EMFILE,
+  UV_ENOBUFS,
+  UV_ENOENT,
+  UV_ENOMEM,
+  UV_ENOSPC,
+  UV_ENOSYS,
+  UV_ENOTCONN,
+  UV_ENOTDIR,
+  UV_EOF,
+  UV_EPIPE,
+  UV_ESRCH,
+  UV_ETIMEDOUT,
+  UV_FILE,
+  UV_FS,
+  UV_FS_EVENT,
+  UV_FS_POLL,
+  UV_GETADDRINFO,
+  UV_GETNAMEINFO,
+  UV_HANDLE,
+  UV_IDLE,
+  UV_NAMED_PIPE,
+  UV_OK,
+  UV_POLL,
+  UV_PREPARE,
+  UV_PROCESS,
+  UV_RANDOM,
+  UV_REQ,
+  UV_RUN_DEFAULT,
+  UV_RUN_NOWAIT,
+  UV_RUN_ONCE,
+  UV_SHUTDOWN,
+  UV_SIGNAL,
+  UV_STREAM,
+  UV_TCP,
+  UV_TIMER,
+  UV_TTY,
+  UV_UDP,
+  UV_UDP_SEND,
+  UV_UNKNOWN,
+  UV_UNKNOWN_HANDLE,
+  UV_UNKNOWN_REQ,
+  UV_VERSION_HEX,
+  UV_WORK,
+  UV_WRITE,
+}
+use uv.core.loop_state.{
+  LoopCore,
+  async_dispatch_at,
+  async_init,
+  claim_ready_timer,
+  dispatch_still_active,
+  drain_due_timers,
+  handle_close,
+  handle_flags,
+  handle_has_ref,
+  handle_is_active,
+  handle_is_closing,
+  handle_ref,
+  handle_unref,
+  hook_start,
+  hook_stop,
+  loop_alive,
+  loop_backend_timeout,
+  loop_can_close,
+  loop_core_new,
+  loop_init_handle,
+  pop_next_closing,
+  pop_next_due_timer,
+  snapshot_async_handles,
+  snapshot_check,
+  snapshot_idle,
+  snapshot_prepare,
+  snapshot_walk_handles,
+  timer_again,
+  timer_get_due_in,
+  timer_get_repeat,
+  timer_set_repeat,
+  timer_start,
+  timer_stop,
+}
+use uv.sys_abi.{
+  sys_clock_gettime,
+  sys_cond_broadcast,
+  sys_cond_destroy,
+  sys_cond_init,
+  sys_cond_signal,
+  sys_cond_timedwait,
+  sys_cond_wait,
+  sys_default_loop_slot,
+  sys_default_loop_state,
+  sys_hrtime_ns,
+  sys_key_create,
+  sys_key_delete,
+  sys_key_get,
+  sys_key_set,
+  sys_mutex_destroy,
+  sys_mutex_init,
+  sys_mutex_init_recursive,
+  sys_mutex_lock,
+  sys_mutex_trylock,
+  sys_mutex_unlock,
+  sys_now_ms,
+  sys_once,
+  sys_poller_close,
+  sys_poller_init,
+  sys_poller_poll_io,
+  sys_poller_wait,
+  sys_poller_wake,
+  sys_rwlock_destroy,
+  sys_rwlock_init,
+  sys_rwlock_rdlock,
+  sys_rwlock_tryrdlock,
+  sys_rwlock_trywrlock,
+  sys_rwlock_unlock,
+  sys_rwlock_wrlock,
+  sys_sem_destroy,
+  sys_sem_init,
+  sys_sem_post,
+  sys_sem_trywait,
+  sys_sem_wait,
+  sys_sleep_ms,
+  sys_thread_create,
+  sys_thread_equal,
+  sys_thread_join,
+  sys_thread_self,
+}
+
+type WorkJob = {
+  pub work_addr: U64,
+  pub wake_wfd: CInt,
+  pub sync_addr: U64,
+}
+
+type ThreadStart = {
+  pub entry: extern "C" fn(Option[Ptr[mut CVoid]]) -> Unit,
+  pub arg_addr: U64,
+}
+
+// --- Internal helpers ---
+
+fn has_completed_work(sync_addr: U64) -> Bool {
+  let Some(sync_ptr) = unsafe { Ptr.from_addr@[WorkSync](sync_addr) } else { return false }
+  let scoped ws = unsafe { borrow_mut_scoped(sync_ptr) }
+  let mp = unsafe { ws.mutex_buf.as_mut_ptr().cast@[CVoid]() }
+  sys_mutex_lock(mp)
+  let nonempty = ws.done.len > 0
+  sys_mutex_unlock(mp)
+  nonempty
+}
+
+fn take_completed_work(sync_addr: U64) -> Vec[DoneWork] {
+  let Some(sync_ptr) = unsafe { Ptr.from_addr@[WorkSync](sync_addr) } else { return [] }
+  let out: iso Vec[DoneWork] = Vec.new()
+  {
+    let scoped ws = unsafe { borrow_mut_scoped(sync_ptr) }
+    let mp = unsafe { ws.mutex_buf.as_mut_ptr().cast@[CVoid]() }
+    sys_mutex_lock(mp)
+    let mut i = 0
+    while i < ws.done.len {
+      let d = ws.done[i]
+      out.push(DoneWork { work_addr: d.work_addr, thread_id: d.thread_id, status: d.status })
+      i += 1
+    }
+    ws.done.clear()
+    sys_mutex_unlock(mp)
+  }
+  out
+}
+
+fn run_completed_work(lp_ptr: Ptr[mut UvLoop], bptr: Ptr[mut LoopBox]) -> Bool {
+  let sync_addr = {
+    let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+    lb.work_sync_addr
+  }
+  let items = take_completed_work(sync_addr)
+  if items.len == 0 { return false }
+  let mut i = 0
+  while i < items.len {
+    let item = items[i]
+    let _ = sys_thread_join(item.thread_id)
+    {
+      let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+      let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+      if lb.core.active_reqs > 0 { lb.core.active_reqs -= 1 }
+      sync_loop_fields(lp, lb)
+    }
+    match unsafe { Ptr.from_addr@[UvWork](item.work_addr) } {
+      Some(wp) => {
+        let cb = {
+          let scoped w = unsafe { borrow_scoped(wp.as_const()) }
+          w.after_work_cb
+        }
+        match cb {
+          Some(f) => unsafe { f(wp, item.status) }
+          None => {}
+        }
+      }
+      None => {}
+    }
+    i += 1
+  }
+  true
+}
+
+fn fire_one_async(bptr: Ptr[mut LoopBox], item: rd DispatchItem) -> Bool {
+  match unsafe { Ptr.from_addr@[UvAsync](item.c_handle_addr) } {
+    Some(ap) => {
+      let pend_ptr = unsafe { ap.byte_offset(120).cast@[CInt]() }
+      let was_pending = unsafe {
+        pend_ptr.atomic_cmpxchg(1i32, 0i32, AtomicOrdering.SeqCst, AtomicOrdering.SeqCst)
+      }
+      if was_pending {
+        let still_ok = {
+          let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+          dispatch_still_active(lb.core, item)
+        }
+        if still_ok {
+          let cb = {
+            let scoped a = unsafe { borrow_scoped(ap.as_const()) }
+            a.async_cb
+          }
+          match cb {
+            Some(f) => {
+              unsafe { f(ap) }
+              return true
+            }
+            None => {}
+          }
+        }
+      }
+    }
+    None => {}
+  }
+  false
+}
+
+fn run_async_callbacks(lp_ptr: Ptr[mut UvLoop], bptr: Ptr[mut LoopBox]) -> Bool {
+  // Fast lock-free check on loop-level `async_notified` (offset 76 in UvLoop)
+  let notif_ptr = unsafe { lp_ptr.byte_offset(76).cast@[CInt]() }
+  if unsafe { notif_ptr.atomic_load(AtomicOrdering.Acquire) } == 0i32 {
+    return false
+  }
+  // Clear loop-level flag with SeqCst BEFORE scanning handles
+  unsafe { notif_ptr.atomic_store(0i32, AtomicOrdering.SeqCst) }
+  let count = {
+    let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+    lb.core.async_list.len
+  }
+  if count == 0 { return false }
+  if count <= 8 {
+    // Zero-allocation stack snapshot for up to 8 async handles (covers async1/2/4/8)
+    let idxs: mut [Int; 8] = [0; 8]
+    let gens: mut [Int; 8] = [0; 8]
+    let addrs: mut [U64; 8] = [0u64; 8]
+    let n = {
+      let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+      let mut k = 0
+      let mut i = 0
+      while i < count and i < 8 and k < 8 {
+        match async_dispatch_at(lb.core, i) {
+          Some(item) => {
+            idxs[k] = item.slot_idx
+            gens[k] = item.slot_gen
+            addrs[k] = item.c_handle_addr
+            k += 1
+          }
+          None => {}
+        }
+        i += 1
+      }
+      k
+    }
+    let mut fired = false
+    let mut j = 0
+    while j < n and j < 8 {
+      let item = DispatchItem {
+        slot_idx: idxs[j],
+        slot_gen: gens[j],
+        kind: UV_ASYNC,
+        c_handle_addr: addrs[j],
+        cb_addr: 1u64,
+      }
+      if fire_one_async(bptr, item) {
+        fired = true
+      }
+      j += 1
+    }
+    return fired
+  }
+  let items = {
+    let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+    snapshot_async_handles(lb.core)
+  }
+  let mut fired = false
+  let mut i = 0
+  while i < items.len {
+    if fire_one_async(bptr, items[i]) {
+      fired = true
+    }
+    i += 1
+  }
+  fired
+}
+
+fn run_due_timers(lp_ptr: Ptr[mut UvLoop], bptr: Ptr[mut LoopBox]) {
+  let ready = {
+    let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+    let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+    let items = drain_due_timers(lb.core)
+    sync_loop_fields(lp, lb)
+    items
+  }
+  let mut i = 0
+  while i < ready.len {
+    let item = ready[i]
+    let ok = {
+      let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+      let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+      let claimed = claim_ready_timer(lb.core, item)
+      sync_loop_fields(lp, lb)
+      claimed
+    }
+    if ok {
+      match unsafe { Ptr.from_addr@[UvTimer](item.c_handle_addr) } {
+        Some(tp) => {
+          let cb = {
+            let scoped t = unsafe { borrow_mut_scoped(tp) }
+            let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+            let id = HandleId { idx: item.slot_idx, gen: item.slot_gen }
+            t.base.flags = handle_flags(lb.core, id)
+            t.timer_cb
+          }
+          match cb {
+            Some(f) => unsafe { f(tp) }
+            None => {}
+          }
+        }
+        None => {}
+      }
+    }
+    i += 1
+  }
+}
+
+fn run_hook_phase(bptr: Ptr[mut LoopBox], items: rd Vec[DispatchItem]) {
+  let mut i = 0
+  while i < items.len {
+    let item = items[i]
+    let active = {
+      let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+      dispatch_still_active(lb.core, item)
+    }
+    if active {
+      match unsafe { Ptr.from_addr@[UvHook](item.c_handle_addr) } {
+        Some(hp) => {
+          let cb = {
+            let scoped h = unsafe { borrow_scoped(hp.as_const()) }
+            h.cb
+          }
+          match cb {
+            Some(f) => unsafe { f(hp) }
+            None => {}
+          }
+        }
+        None => {}
+      }
+    }
+    i += 1
+  }
+}
+
+fn run_closing_handles(lp_ptr: Ptr[mut UvLoop], bptr: Ptr[mut LoopBox]) {
+  while true {
+    let next_opt = {
+      let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+      let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+      let res = pop_next_closing(lb.core)
+      sync_loop_fields(lp, lb)
+      res
+    }
+    let Some(item) = next_opt else { return }
+    match unsafe { Ptr.from_addr@[UvHandle](item.c_handle_addr) } {
+      Some(hp) => {
+        let cb = {
+          let scoped h = unsafe { borrow_mut_scoped(hp) }
+          h.flags = FLAG_CLOSED
+          h.magic = 0u64
+          h.close_cb
+        }
+        match cb {
+          Some(f) => unsafe { f(hp) }
+          None => {}
+        }
+      }
+      None => {}
+    }
+  }
+}
+
+// --- Version & Error String Exports (`v0.8.0` `c"..."` `.rodata` strings) ---
+
+pub export "C" fn uv_version() -> CUInt = UV_VERSION_HEX
+
+pub export "C" fn uv_version_string() -> Ptr[CChar] = c"1.50.0"
+
+pub export "C" fn uv_translate_sys_error(sys_errno: CInt) -> CInt {
+  if sys_errno <= 0i32 { return sys_errno }
+  0i32 - sys_errno
+}
+
+pub export "C" fn uv_err_name(err: CInt) -> Ptr[CChar] {
+  let e = err.to_int()
+  if e == UV_OK { return c"OK" }
+  if e == UV_ENOENT { return c"ENOENT" }
+  if e == UV_ESRCH { return c"ESRCH" }
+  if e == UV_EINTR { return c"EINTR" }
+  if e == UV_EIO { return c"EIO" }
+  if e == UV_EBADF { return c"EBADF" }
+  if e == UV_ENOMEM { return c"ENOMEM" }
+  if e == UV_EACCES { return c"EACCES" }
+  if e == UV_EFAULT { return c"EFAULT" }
+  if e == UV_EBUSY { return c"EBUSY" }
+  if e == UV_EEXIST { return c"EEXIST" }
+  if e == UV_ENOTDIR { return c"ENOTDIR" }
+  if e == UV_EISDIR { return c"EISDIR" }
+  if e == UV_EINVAL { return c"EINVAL" }
+  if e == UV_EMFILE { return c"EMFILE" }
+  if e == UV_ENOSPC { return c"ENOSPC" }
+  if e == UV_EPIPE { return c"EPIPE" }
+  if e == UV_EAGAIN { return c"EAGAIN" }
+  if e == UV_EINPROGRESS { return c"EINPROGRESS" }
+  if e == UV_EALREADY { return c"EALREADY" }
+  if e == UV_EADDRINUSE { return c"EADDRINUSE" }
+  if e == UV_EADDRNOTAVAIL { return c"EADDRNOTAVAIL" }
+  if e == UV_ECONNRESET { return c"ECONNRESET" }
+  if e == UV_ENOBUFS { return c"ENOBUFS" }
+  if e == UV_EISCONN { return c"EISCONN" }
+  if e == UV_ENOTCONN { return c"ENOTCONN" }
+  if e == UV_ETIMEDOUT { return c"ETIMEDOUT" }
+  if e == UV_ECONNREFUSED { return c"ECONNREFUSED" }
+  if e == UV_ENOSYS { return c"ENOSYS" }
+  if e == UV_ECANCELED { return c"ECANCELED" }
+  if e == UV_EOF { return c"EOF" }
+  c"UNKNOWN"
+}
+
+pub export "C" fn uv_strerror(err: CInt) -> Ptr[CChar] {
+  let e = err.to_int()
+  if e == UV_OK { return c"success" }
+  if e == UV_ENOENT { return c"no such file or directory" }
+  if e == UV_ESRCH { return c"no such process" }
+  if e == UV_EINTR { return c"interrupted system call" }
+  if e == UV_EIO { return c"i/o error" }
+  if e == UV_EBADF { return c"bad file descriptor" }
+  if e == UV_ENOMEM { return c"not enough memory" }
+  if e == UV_EACCES { return c"permission denied" }
+  if e == UV_EFAULT { return c"bad address in system call argument" }
+  if e == UV_EBUSY { return c"resource busy or locked" }
+  if e == UV_EEXIST { return c"file already exists" }
+  if e == UV_ENOTDIR { return c"not a directory" }
+  if e == UV_EISDIR { return c"illegal operation on a directory" }
+  if e == UV_EINVAL { return c"invalid argument" }
+  if e == UV_EMFILE { return c"too many open files" }
+  if e == UV_ENOSPC { return c"no space left on device" }
+  if e == UV_EPIPE { return c"broken pipe" }
+  if e == UV_EAGAIN { return c"resource temporarily unavailable" }
+  if e == UV_EINPROGRESS { return c"operation now in progress" }
+  if e == UV_EALREADY { return c"connection already in progress" }
+  if e == UV_EADDRINUSE { return c"address already in use" }
+  if e == UV_EADDRNOTAVAIL { return c"address not available" }
+  if e == UV_ECONNRESET { return c"connection reset by peer" }
+  if e == UV_ENOBUFS { return c"no buffer space available" }
+  if e == UV_EISCONN { return c"socket is already connected" }
+  if e == UV_ENOTCONN { return c"socket is not connected" }
+  if e == UV_ETIMEDOUT { return c"connection timed out" }
+  if e == UV_ECONNREFUSED { return c"connection refused" }
+  if e == UV_ENOSYS { return c"function not implemented" }
+  if e == UV_ECANCELED { return c"operation canceled" }
+  if e == UV_EOF { return c"end of file" }
+  c"unknown error"
+}
+
+// --- Loop Lifecycle Exports ---
+
+pub export "C" fn uv_loop_size() -> CSize = size_of@[UvLoop]().to_u64()
+
+pub export "C" fn uv_loop_init(loop_opt: Option[Ptr[mut UvLoop]]) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let kq = sys_poller_init()
+  if kq < 0i32 { return UV_ENOMEM.to_i32() }
+
+  let ws_ptr = unsafe { into_raw(WorkSync { mutex_buf: [0u64; 8], done: [] }) }
+  let mr = {
+    let scoped ws = unsafe { borrow_mut_scoped(ws_ptr) }
+    let mp = unsafe { ws.mutex_buf.as_mut_ptr().cast@[CVoid]() }
+    sys_mutex_init(mp)
+  }
+  if mr != 0i32 {
+    let _drop_ws: WorkSync = unsafe { from_raw(ws_ptr) }
+    sys_poller_close(kq)
+    return mr
+  }
+
+  let now = sys_now_ms()
+  let bptr = unsafe {
+    into_raw(LoopBox {
+      core: loop_core_new(now),
+      work_sync_addr: ws_ptr.addr(),
+      last_synced_active_handles: 0,
+    })
+  }
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  // Preserve caller-set `lp.data` (matches upstream libuv `uv_loop_init` + `test-loop-close`).
+  lp.active_handles = 0u32
+  lp.active_reqs_count = 0u32
+  lp.stop_flag = 0u32
+  lp.magic = MAGIC_UV_LOOP
+  lp.box_addr = bptr.addr()
+  lp.kq_fd = kq
+  lp.async_notified = 0i32
+  lp.in_poll = 0i32
+  lp.time = now
+  0i32
+}
+
+pub export "C" fn uv_default_loop() -> Option[Ptr[mut UvLoop]] {
+  let state_ptr = sys_default_loop_state()
+  let slot_ptr = unsafe { sys_default_loop_slot().cast@[UvLoop]() }
+  if unsafe { state_ptr.atomic_load(AtomicOrdering.Acquire) } == 2i32 {
+    return Some(slot_ptr)
+  }
+  let won = unsafe {
+    state_ptr.atomic_cmpxchg(0i32, 1i32, AtomicOrdering.SeqCst, AtomicOrdering.SeqCst)
+  }
+  if won {
+    if uv_loop_init(Some(slot_ptr)) != 0i32 {
+      unsafe { state_ptr.atomic_store(0i32, AtomicOrdering.Release) }
+      return None
+    }
+    unsafe { state_ptr.atomic_store(2i32, AtomicOrdering.Release) }
+    return Some(slot_ptr)
+  }
+  while unsafe { state_ptr.atomic_load(AtomicOrdering.Acquire) } == 1i32 {
+    sys_sleep_ms(1u32)
+  }
+  if unsafe { state_ptr.atomic_load(AtomicOrdering.Acquire) } == 2i32 {
+    Some(slot_ptr)
+  } else {
+    None
+  }
+}
+
+pub export "C" fn uv_loop_close(loop_opt: Option[Ptr[mut UvLoop]]) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let Some(bptr) = loop_box_ptr(lp) else { return UV_EINVAL.to_i32() }
+  let can = {
+    let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+    loop_can_close(lb.core)
+  }
+  if can != UV_OK { return can.to_i32() }
+
+  sys_poller_close(lp.kq_fd)
+  lp.kq_fd = -1i32
+  lp.async_notified = 0i32
+  lp.in_poll = 0i32
+  lp.magic = 0u64
+  lp.box_addr = 0u64
+
+  let owned: LoopBox = unsafe { from_raw(bptr) }
+  match unsafe { Ptr.from_addr@[WorkSync](owned.work_sync_addr) } {
+    Some(ws_ptr) => {
+      {
+        let scoped ws = unsafe { borrow_mut_scoped(ws_ptr) }
+        let mp = unsafe { ws.mutex_buf.as_mut_ptr().cast@[CVoid]() }
+        sys_mutex_destroy(mp)
+      }
+      let _drop_ws: WorkSync = unsafe { from_raw(ws_ptr) }
+    }
+    None => {}
+  }
+
+  // If closing the process-wide default loop, reset its init state so a future
+  // `uv_default_loop()` call re-initializes it cleanly (matches libuv tests).
+  let default_slot = sys_default_loop_slot()
+  if lp_ptr.addr() == default_slot.addr() {
+    let state_ptr = sys_default_loop_state()
+    unsafe { state_ptr.atomic_store(0i32, AtomicOrdering.Release) }
+  }
+  0i32
+}
+
+pub export "C" fn uv_loop_alive(loop_opt: Option[Ptr[UvLoop]]) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return 0i32 }
+  let scoped lp = unsafe { borrow_scoped(lp_ptr) }
+  let Some(bptr) = loop_box_ptr(lp) else { return 0i32 }
+  let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+  if is_loop_alive(lp, lb) { 1i32 } else { 0i32 }
+}
+
+pub export "C" fn uv_stop(loop_opt: Option[Ptr[mut UvLoop]]) {
+  let Some(lp_ptr) = loop_opt else { return }
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let Some(bptr) = loop_box_ptr(lp) else { return }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  lb.core.stop_flag = 1
+  lp.stop_flag = 1u32
+}
+
+pub export "C" fn uv_now(loop_opt: Option[Ptr[UvLoop]]) -> U64 {
+  let Some(lp_ptr) = loop_opt else { return 0u64 }
+  let scoped lp = unsafe { borrow_scoped(lp_ptr) }
+  let Some(bptr) = loop_box_ptr(lp) else { return lp.time }
+  let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+  lb.core.time
+}
+
+pub export "C" fn uv_update_time(loop_opt: Option[Ptr[mut UvLoop]]) {
+  let Some(lp_ptr) = loop_opt else { return }
+  let now = sys_now_ms()
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let Some(bptr) = loop_box_ptr(lp) else { return }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  lb.core.time = now
+  lp.time = now
+}
+
+pub export "C" fn uv_hrtime() -> U64 = sys_hrtime_ns()
+
+pub export "C" fn uv_sleep(msec: CUInt) {
+  sys_sleep_ms(msec)
+}
+
+pub export "C" fn uv_backend_fd(loop_opt: Option[Ptr[UvLoop]]) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return -1i32 }
+  let scoped lp = unsafe { borrow_scoped(lp_ptr) }
+  lp.kq_fd
+}
+
+pub export "C" fn uv_backend_timeout(loop_opt: Option[Ptr[UvLoop]]) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return 0i32 }
+  let scoped lp = unsafe { borrow_scoped(lp_ptr) }
+  let Some(bptr) = loop_box_ptr(lp) else { return 0i32 }
+  let sync_addr = {
+    let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+    lb.work_sync_addr
+  }
+  let pending = has_completed_work(sync_addr)
+  let ext_active = {
+    let scoped lp = unsafe { borrow_scoped(lp_ptr) }
+    lp.active_handles > 0u32
+  }
+  let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+  loop_backend_timeout(lb.core, UV_RUN_DEFAULT, pending, ext_active).to_i32()
+}
+
+pub export "C" fn uv_loop_get_data(loop_opt: Option[Ptr[UvLoop]]) -> Option[Ptr[mut CVoid]] {
+  let Some(lp_ptr) = loop_opt else { return None }
+  let scoped lp = unsafe { borrow_scoped(lp_ptr) }
+  match lp.data { Some(p) => Some(p), None => None }
+}
+
+pub export "C" fn uv_loop_set_data(loop_opt: Option[Ptr[mut UvLoop]], data: imm Option[Ptr[mut CVoid]]) {
+  let Some(lp_ptr) = loop_opt else { return }
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  lp.data = data
+}
+
+pub export "C" fn uv_walk(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  walk_cb: Option[extern "C" fn(Ptr[mut UvHandle], Option[Ptr[mut CVoid]]) -> Unit],
+  arg: imm Option[Ptr[mut CVoid]],
+) {
+  let Some(lp_ptr) = loop_opt else { return }
+  let Some(cb) = walk_cb else { return }
+  let bptr = {
+    let scoped lp = unsafe { borrow_scoped(lp_ptr.as_const()) }
+    let Some(bp) = loop_box_ptr(lp) else { return }
+    bp
+  }
+  let addrs = {
+    let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+    snapshot_walk_handles(lb.core)
+  }
+  let mut i = 0
+  while i < addrs.len {
+    match unsafe { Ptr.from_addr@[UvHandle](addrs[i]) } {
+      Some(hp) => unsafe { cb(hp, arg) }
+      None => {}
+    }
+    i += 1
+  }
+}
+
+/// Exact libuv v1.50.0 `uv_run(loop, mode)` loop driver.
+pub export "C" fn uv_run(loop_opt: Option[Ptr[mut UvLoop]], mode: CInt) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return 0i32 }
+  let bptr = {
+    let scoped lp = unsafe { borrow_scoped(lp_ptr.as_const()) }
+    let Some(bp) = loop_box_ptr(lp) else { return 0i32 }
+    bp
+  }
+  let m = mode.to_int()
+  let mut r = {
+    let scoped lp = unsafe { borrow_scoped(lp_ptr.as_const()) }
+    let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+    is_loop_alive(lp, lb)
+  }
+  if not r {
+    uv_update_time(Some(lp_ptr))
+  }
+
+  let initial_stopped = {
+    let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+    lb.core.stop_flag != 0
+  }
+  if m == UV_RUN_DEFAULT and r and not initial_stopped {
+    uv_update_time(Some(lp_ptr))
+    let has_timers = {
+      let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+      lb.core.timer_heap.len > 0
+    }
+    if has_timers {
+      run_due_timers(lp_ptr, bptr)
+    }
+  }
+
+  while r {
+    let (stopped, has_reqs, has_idle, has_prep) = {
+      let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+      (
+        lb.core.stop_flag != 0,
+        lb.core.active_reqs > 0,
+        lb.core.idle_list.len > 0,
+        lb.core.prepare_list.len > 0,
+      )
+    }
+    if stopped { break }
+
+    let can_sleep = not has_idle and (not has_reqs or {
+      let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+      not has_completed_work(lb.work_sync_addr)
+    })
+
+    let work_ran = if has_reqs { run_completed_work(lp_ptr, bptr) } else { false }
+    let io_done_ran = {
+      let has_d = {
+        let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+        io_has_done(lb.core.io)
+      }
+      if has_d { run_pending_io_reqs(lp_ptr, bptr) } else { false }
+    }
+    let async_ran = run_async_callbacks(lp_ptr, bptr)
+    let ran_pending = work_ran or io_done_ran or async_ran
+
+    if has_idle {
+      let idle_items = {
+        let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+        snapshot_idle(lb.core)
+      }
+      run_hook_phase(bptr, idle_items)
+    }
+
+    if has_prep {
+      let prep_items = {
+        let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+        snapshot_prepare(lb.core)
+      }
+      run_hook_phase(bptr, prep_items)
+    }
+
+    let (kq, timeout, has_io) = {
+      let scoped lp = unsafe { borrow_scoped(lp_ptr.as_const()) }
+      let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+      let more_pending = ran_pending or io_has_done(lb.core.io) or (lb.core.active_reqs > 0 and has_completed_work(lb.work_sync_addr))
+      let t = if (m == UV_RUN_ONCE and can_sleep and not ran_pending) or m == UV_RUN_DEFAULT {
+        loop_backend_timeout(lb.core, m, more_pending, lp.active_handles > 0u32)
+      } else {
+        0
+      }
+      let io_on = lb.core.io.active_io_count > 0 or lb.core.io.dirty_watchers.len > 0
+      (lp.kq_fd, t, io_on)
+    }
+
+    if has_io {
+      let changes = {
+        let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+        io_collect_changes(lb.core.io)
+      }
+      let notif_ptr = unsafe { lp_ptr.byte_offset(76).cast@[CInt]() }
+      let poll_ptr = unsafe { lp_ptr.byte_offset(80).cast@[CInt]() }
+      unsafe { poll_ptr.atomic_store(1i32, AtomicOrdering.SeqCst) }
+      let eff_timeout = if unsafe { notif_ptr.atomic_load(AtomicOrdering.SeqCst) } != 0i32 {
+        0
+      } else {
+        timeout
+      }
+      let ready = sys_poller_poll_io(kq, changes, eff_timeout)
+      unsafe { poll_ptr.atomic_store(0i32, AtomicOrdering.Release) }
+      uv_update_time(Some(lp_ptr))
+      if ready.len > 0 {
+        dispatch_io_events(lp_ptr, bptr, ready)
+      }
+    } else if timeout != 0 {
+      // 3-state Dekker wake-elision protocol (zero I/O watchers fast path):
+      let notif_ptr = unsafe { lp_ptr.byte_offset(76).cast@[CInt]() }
+      let poll_ptr = unsafe { lp_ptr.byte_offset(80).cast@[CInt]() }
+      unsafe { poll_ptr.atomic_store(1i32, AtomicOrdering.SeqCst) }
+      if unsafe { notif_ptr.atomic_load(AtomicOrdering.SeqCst) } == 0i32 {
+        let _ = sys_poller_wait(kq, timeout)
+      }
+      unsafe { poll_ptr.atomic_store(0i32, AtomicOrdering.Release) }
+      uv_update_time(Some(lp_ptr))
+    } else if not ran_pending {
+      uv_update_time(Some(lp_ptr))
+    }
+
+    let (has_reqs2, has_io_done2, has_check) = {
+      let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+      (lb.core.active_reqs > 0, io_has_done(lb.core.io), lb.core.check_list.len > 0)
+    }
+    if has_reqs2 { let _ = run_completed_work(lp_ptr, bptr) }
+    if has_io_done2 { let _ = run_pending_io_reqs(lp_ptr, bptr) }
+    let _ = run_async_callbacks(lp_ptr, bptr)
+
+    if has_check {
+      let check_items = {
+        let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+        snapshot_check(lb.core)
+      }
+      run_hook_phase(bptr, check_items)
+    }
+
+    let has_closing = {
+      let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+      lb.core.closing_head < lb.core.closing_queue.len
+    }
+    if has_closing {
+      run_closing_handles(lp_ptr, bptr)
+    }
+
+    let has_timers = {
+      let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+      lb.core.timer_heap.len > 0
+    }
+    if has_timers {
+      if has_check or has_closing {
+        uv_update_time(Some(lp_ptr))
+      }
+      run_due_timers(lp_ptr, bptr)
+    }
+
+    r = {
+      let scoped lp = unsafe { borrow_scoped(lp_ptr.as_const()) }
+      let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+      is_loop_alive(lp, lb)
+    }
+    if m == UV_RUN_ONCE or m == UV_RUN_NOWAIT {
+      break
+    }
+  }
+
+  {
+    let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+    let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+    if lb.core.stop_flag != 0 {
+      lb.core.stop_flag = 0
+      lp.stop_flag = 0u32
+    }
+    sync_loop_fields(lp, lb)
+  }
+  if r { 1i32 } else { 0i32 }
+}
+
+// --- Handle Base Exports ---
+
+pub export "C" fn uv_handle_size(htype: CInt) -> CSize {
+  let k = htype.to_int()
+  if k == UV_ASYNC { return size_of@[UvAsync]().to_u64() }
+  if k == UV_CHECK or k == UV_IDLE or k == UV_PREPARE { return size_of@[UvHook]().to_u64() }
+  if k == UV_TIMER { return size_of@[UvTimer]().to_u64() }
+  if k == UV_HANDLE { return size_of@[UvHandle]().to_u64() }
+  if k == UV_STREAM { return size_of@[UvStream]().to_u64() }
+  if k == UV_TCP { return size_of@[UvTcp]().to_u64() }
+  if k == UV_NAMED_PIPE { return size_of@[UvPipe]().to_u64() }
+  if k == UV_UDP { return size_of@[UvUdp]().to_u64() }
+  if k == UV_POLL { return size_of@[UvPoll]().to_u64() }
+  if k == UV_SIGNAL { return size_of@[UvSignal]().to_u64() }
+  if k == UV_PROCESS { return size_of@[UvProcess]().to_u64() }
+  if k == UV_TTY { return size_of@[UvTty]().to_u64() }
+  0u64
+}
+
+pub export "C" fn uv_handle_get_type(h_opt: Option[Ptr[UvHandle]]) -> CInt {
+  let Some(hp) = h_opt else { return UV_UNKNOWN_HANDLE.to_i32() }
+  let scoped h = unsafe { borrow_scoped(hp) }
+  h.handle_type
+}
+
+pub export "C" fn uv_handle_type_name(htype: CInt) -> Option[Ptr[CChar]] {
+  let k = htype.to_int()
+  if k == UV_ASYNC { return Some(c"async") }
+  if k == UV_CHECK { return Some(c"check") }
+  if k == UV_FS_EVENT { return Some(c"fs_event") }
+  if k == UV_FS_POLL { return Some(c"fs_poll") }
+  if k == UV_HANDLE { return Some(c"handle") }
+  if k == UV_IDLE { return Some(c"idle") }
+  if k == UV_NAMED_PIPE { return Some(c"pipe") }
+  if k == UV_POLL { return Some(c"poll") }
+  if k == UV_PREPARE { return Some(c"prepare") }
+  if k == UV_PROCESS { return Some(c"process") }
+  if k == UV_STREAM { return Some(c"stream") }
+  if k == UV_TCP { return Some(c"tcp") }
+  if k == UV_TIMER { return Some(c"timer") }
+  if k == UV_TTY { return Some(c"tty") }
+  if k == UV_UDP { return Some(c"udp") }
+  if k == UV_SIGNAL { return Some(c"signal") }
+  if k == UV_FILE { return Some(c"file") }
+  None
+}
+
+pub export "C" fn uv_handle_get_data(h_opt: Option[Ptr[UvHandle]]) -> Option[Ptr[mut CVoid]] {
+  let Some(hp) = h_opt else { return None }
+  let scoped h = unsafe { borrow_scoped(hp) }
+  match h.data { Some(p) => Some(p), None => None }
+}
+
+pub export "C" fn uv_handle_set_data(h_opt: Option[Ptr[mut UvHandle]], data: imm Option[Ptr[mut CVoid]]) {
+  let Some(hp) = h_opt else { return }
+  let scoped h = unsafe { borrow_mut_scoped(hp) }
+  h.data = data
+}
+
+pub export "C" fn uv_handle_get_loop(h_opt: Option[Ptr[UvHandle]]) -> Option[Ptr[mut UvLoop]] {
+  let Some(hp) = h_opt else { return None }
+  let scoped h = unsafe { borrow_scoped(hp) }
+  match h.loop_ptr { Some(p) => Some(p), None => None }
+}
+
+pub export "C" fn uv_is_active(h_opt: Option[Ptr[UvHandle]]) -> CInt {
+  let Some(hp) = h_opt else { return 0i32 }
+  let scoped h = unsafe { borrow_scoped(hp) }
+  let Some(id) = handle_id_of(h) else { return 0i32 }
+  let Some(lp_ptr) = h.loop_ptr else { return 0i32 }
+  let scoped lp = unsafe { borrow_scoped(lp_ptr.as_const()) }
+  let Some(bptr) = loop_box_ptr(lp) else { return 0i32 }
+  let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+  if handle_is_active(lb.core, id) { 1i32 } else { 0i32 }
+}
+
+pub export "C" fn uv_is_closing(h_opt: Option[Ptr[UvHandle]]) -> CInt {
+  let Some(hp) = h_opt else { return 0i32 }
+  let scoped h = unsafe { borrow_scoped(hp) }
+  if (h.flags & (FLAG_CLOSING | FLAG_CLOSED)) != 0u32 { return 1i32 }
+  let Some(id) = handle_id_of(h) else { return 0i32 }
+  let Some(lp_ptr) = h.loop_ptr else { return 0i32 }
+  let scoped lp = unsafe { borrow_scoped(lp_ptr.as_const()) }
+  let Some(bptr) = loop_box_ptr(lp) else { return 0i32 }
+  let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+  if handle_is_closing(lb.core, id) { 1i32 } else { 0i32 }
+}
+
+pub export "C" fn uv_ref(h_opt: Option[Ptr[mut UvHandle]]) {
+  let Some(hp) = h_opt else { return }
+  let scoped h = unsafe { borrow_mut_scoped(hp) }
+  let Some(id) = handle_id_of(h) else { return }
+  let Some(lp_ptr) = h.loop_ptr else { return }
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let Some(bptr) = loop_box_ptr(lp) else { return }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  handle_ref(lb.core, id)
+  h.flags = handle_flags(lb.core, id)
+  sync_loop_fields(lp, lb)
+}
+
+pub export "C" fn uv_unref(h_opt: Option[Ptr[mut UvHandle]]) {
+  let Some(hp) = h_opt else { return }
+  let scoped h = unsafe { borrow_mut_scoped(hp) }
+  let Some(id) = handle_id_of(h) else { return }
+  let Some(lp_ptr) = h.loop_ptr else { return }
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let Some(bptr) = loop_box_ptr(lp) else { return }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  handle_unref(lb.core, id)
+  h.flags = handle_flags(lb.core, id)
+  sync_loop_fields(lp, lb)
+}
+
+pub export "C" fn uv_has_ref(h_opt: Option[Ptr[UvHandle]]) -> CInt {
+  let Some(hp) = h_opt else { return 0i32 }
+  let scoped h = unsafe { borrow_scoped(hp) }
+  let Some(id) = handle_id_of(h) else { return 0i32 }
+  let Some(lp_ptr) = h.loop_ptr else { return 0i32 }
+  let scoped lp = unsafe { borrow_scoped(lp_ptr.as_const()) }
+  let Some(bptr) = loop_box_ptr(lp) else { return 0i32 }
+  let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+  if handle_has_ref(lb.core, id) { 1i32 } else { 0i32 }
+}
+
+pub export "C" fn uv_close(
+  h_opt: Option[Ptr[mut UvHandle]],
+  close_cb: imm Option[extern "C" fn(Ptr[mut UvHandle]) -> Unit],
+) {
+  let Some(hp) = h_opt else { return }
+  let (id, lp_ptr, bptr, kind) = {
+    let scoped h = unsafe { borrow_mut_scoped(hp) }
+    let Some(hid) = handle_id_of(h) else { return }
+    let Some(lp_p) = h.loop_ptr else { return }
+    let scoped lp = unsafe { borrow_mut_scoped(lp_p) }
+    let Some(bp) = loop_box_ptr(lp) else { return }
+    let scoped lb = unsafe { borrow_mut_scoped(bp) }
+    h.close_cb = close_cb
+    let cb_tag = if close_cb.is_some() { 1u64 } else { 0u64 }
+    handle_close(lb.core, hid, cb_tag)
+    h.flags = handle_flags(lb.core, hid)
+    sync_loop_fields(lp, lb)
+    (hid, lp_p, bp, h.handle_type.to_int())
+  }
+  if kind == UV_TCP or kind == UV_NAMED_PIPE or kind == UV_UDP or kind == UV_POLL or kind == UV_TTY {
+    close_io_handle(lp_ptr, bptr, id, kind)
+  } else if kind == UV_SIGNAL or kind == UV_PROCESS {
+    close_ext_handle(lp_ptr, bptr, id, kind)
+  }
+}
+
+// --- Timer Exports ---
+
+pub export "C" fn uv_timer_init(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  handle_opt: Option[Ptr[mut UvTimer]],
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(tp) = handle_opt else { return UV_EINVAL.to_i32() }
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let Some(bptr) = loop_box_ptr(lp) else { return UV_EINVAL.to_i32() }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  let scoped t = unsafe { borrow_mut_scoped(tp) }
+  let id = loop_init_handle(lb.core, UV_TIMER, tp.addr())
+  init_base_handle(lp_ptr, t.base, UV_TIMER, id)
+  t.timer_cb = None
+  t.timeout = 0u64
+  t.repeat = 0u64
+  t.start_id = 0u64
+  sync_loop_fields(lp, lb)
+  0i32
+}
+
+pub export "C" fn uv_timer_start(
+  handle_opt: Option[Ptr[mut UvTimer]],
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvTimer]) -> Unit],
+  timeout: U64,
+  repeat: U64,
+) -> CInt {
+  let Some(tp) = handle_opt else { return UV_EINVAL.to_i32() }
+  if cb_opt.is_none() { return UV_EINVAL.to_i32() }
+  let scoped t = unsafe { borrow_mut_scoped(tp) }
+  let Some(id) = handle_id_of(t.base) else { return UV_EINVAL.to_i32() }
+  let Some(lp_ptr) = t.base.loop_ptr else { return UV_EINVAL.to_i32() }
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let Some(bptr) = loop_box_ptr(lp) else { return UV_EINVAL.to_i32() }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  t.timer_cb = cb_opt
+  let rc = timer_start(lb.core, id, 1u64, timeout, repeat)
+  if rc == UV_OK {
+    let slot = lb.core.slots[id.idx]
+    t.timeout = slot.timeout
+    t.repeat = slot.repeat
+    t.start_id = slot.start_id
+    t.base.flags = slot.flags
+    sync_loop_fields(lp, lb)
+  }
+  rc.to_i32()
+}
+
+pub export "C" fn uv_timer_stop(handle_opt: Option[Ptr[mut UvTimer]]) -> CInt {
+  let Some(tp) = handle_opt else { return UV_EINVAL.to_i32() }
+  let scoped t = unsafe { borrow_mut_scoped(tp) }
+  let Some(id) = handle_id_of(t.base) else { return 0i32 }
+  let Some(lp_ptr) = t.base.loop_ptr else { return 0i32 }
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let Some(bptr) = loop_box_ptr(lp) else { return 0i32 }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  let rc = timer_stop(lb.core, id)
+  t.base.flags = handle_flags(lb.core, id)
+  sync_loop_fields(lp, lb)
+  rc.to_i32()
+}
+
+pub export "C" fn uv_timer_again(handle_opt: Option[Ptr[mut UvTimer]]) -> CInt {
+  let Some(tp) = handle_opt else { return UV_EINVAL.to_i32() }
+  let scoped t = unsafe { borrow_mut_scoped(tp) }
+  let Some(id) = handle_id_of(t.base) else { return UV_EINVAL.to_i32() }
+  let Some(lp_ptr) = t.base.loop_ptr else { return UV_EINVAL.to_i32() }
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let Some(bptr) = loop_box_ptr(lp) else { return UV_EINVAL.to_i32() }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  let rc = timer_again(lb.core, id)
+  if rc == UV_OK {
+    let slot = lb.core.slots[id.idx]
+    t.timeout = slot.timeout
+    t.repeat = slot.repeat
+    t.start_id = slot.start_id
+    t.base.flags = slot.flags
+    sync_loop_fields(lp, lb)
+  }
+  rc.to_i32()
+}
+
+pub export "C" fn uv_timer_set_repeat(handle_opt: Option[Ptr[mut UvTimer]], repeat: U64) {
+  let Some(tp) = handle_opt else { return }
+  let scoped t = unsafe { borrow_mut_scoped(tp) }
+  t.repeat = repeat
+  let Some(id) = handle_id_of(t.base) else { return }
+  let Some(lp_ptr) = t.base.loop_ptr else { return }
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let Some(bptr) = loop_box_ptr(lp) else { return }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  timer_set_repeat(lb.core, id, repeat)
+}
+
+pub export "C" fn uv_timer_get_repeat(handle_opt: Option[Ptr[UvTimer]]) -> U64 {
+  let Some(tp) = handle_opt else { return 0u64 }
+  let scoped t = unsafe { borrow_scoped(tp) }
+  let Some(id) = handle_id_of(t.base) else { return t.repeat }
+  let Some(lp_ptr) = t.base.loop_ptr else { return t.repeat }
+  let scoped lp = unsafe { borrow_scoped(lp_ptr.as_const()) }
+  let Some(bptr) = loop_box_ptr(lp) else { return t.repeat }
+  let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+  timer_get_repeat(lb.core, id)
+}
+
+pub export "C" fn uv_timer_get_due_in(handle_opt: Option[Ptr[UvTimer]]) -> U64 {
+  let Some(tp) = handle_opt else { return 0u64 }
+  let scoped t = unsafe { borrow_scoped(tp) }
+  let Some(id) = handle_id_of(t.base) else { return 0u64 }
+  let Some(lp_ptr) = t.base.loop_ptr else { return 0u64 }
+  let scoped lp = unsafe { borrow_scoped(lp_ptr.as_const()) }
+  let Some(bptr) = loop_box_ptr(lp) else { return 0u64 }
+  let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+  timer_get_due_in(lb.core, id)
+}
+
+// --- Idle / Prepare / Check Exports ---
+
+fn hook_init_common(loop_opt: Option[Ptr[mut UvLoop]], handle_opt: Option[Ptr[mut UvHook]], kind: Int) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(hp) = handle_opt else { return UV_EINVAL.to_i32() }
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let Some(bptr) = loop_box_ptr(lp) else { return UV_EINVAL.to_i32() }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  let scoped h = unsafe { borrow_mut_scoped(hp) }
+  let id = loop_init_handle(lb.core, kind, hp.addr())
+  init_base_handle(lp_ptr, h.base, kind, id)
+  h.cb = None
+  sync_loop_fields(lp, lb)
+  0i32
+}
+
+fn hook_start_common(
+  handle_opt: Option[Ptr[mut UvHook]],
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvHook]) -> Unit],
+  kind: Int,
+) -> CInt {
+  let Some(hp) = handle_opt else { return UV_EINVAL.to_i32() }
+  if cb_opt.is_none() { return UV_EINVAL.to_i32() }
+  let scoped h = unsafe { borrow_mut_scoped(hp) }
+  let Some(id) = handle_id_of(h.base) else { return UV_EINVAL.to_i32() }
+  let Some(lp_ptr) = h.base.loop_ptr else { return UV_EINVAL.to_i32() }
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let Some(bptr) = loop_box_ptr(lp) else { return UV_EINVAL.to_i32() }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  h.cb = cb_opt
+  let rc = hook_start(lb.core, id, kind, 1u64)
+  h.base.flags = handle_flags(lb.core, id)
+  sync_loop_fields(lp, lb)
+  rc.to_i32()
+}
+
+fn hook_stop_common(handle_opt: Option[Ptr[mut UvHook]], kind: Int) -> CInt {
+  let Some(hp) = handle_opt else { return UV_EINVAL.to_i32() }
+  let scoped h = unsafe { borrow_mut_scoped(hp) }
+  let Some(id) = handle_id_of(h.base) else { return 0i32 }
+  let Some(lp_ptr) = h.base.loop_ptr else { return 0i32 }
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let Some(bptr) = loop_box_ptr(lp) else { return 0i32 }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  let rc = hook_stop(lb.core, id, kind)
+  h.base.flags = handle_flags(lb.core, id)
+  sync_loop_fields(lp, lb)
+  rc.to_i32()
+}
+
+pub export "C" fn uv_idle_init(l: Option[Ptr[mut UvLoop]], h: Option[Ptr[mut UvHook]]) -> CInt =
+  hook_init_common(l, h, UV_IDLE)
+pub export "C" fn uv_idle_start(h: Option[Ptr[mut UvHook]], cb: imm Option[extern "C" fn(Ptr[mut UvHook]) -> Unit]) -> CInt =
+  hook_start_common(h, cb, UV_IDLE)
+pub export "C" fn uv_idle_stop(h: Option[Ptr[mut UvHook]]) -> CInt =
+  hook_stop_common(h, UV_IDLE)
+
+pub export "C" fn uv_prepare_init(l: Option[Ptr[mut UvLoop]], h: Option[Ptr[mut UvHook]]) -> CInt =
+  hook_init_common(l, h, UV_PREPARE)
+pub export "C" fn uv_prepare_start(h: Option[Ptr[mut UvHook]], cb: imm Option[extern "C" fn(Ptr[mut UvHook]) -> Unit]) -> CInt =
+  hook_start_common(h, cb, UV_PREPARE)
+pub export "C" fn uv_prepare_stop(h: Option[Ptr[mut UvHook]]) -> CInt =
+  hook_stop_common(h, UV_PREPARE)
+
+pub export "C" fn uv_check_init(l: Option[Ptr[mut UvLoop]], h: Option[Ptr[mut UvHook]]) -> CInt =
+  hook_init_common(l, h, UV_CHECK)
+pub export "C" fn uv_check_start(h: Option[Ptr[mut UvHook]], cb: imm Option[extern "C" fn(Ptr[mut UvHook]) -> Unit]) -> CInt =
+  hook_start_common(h, cb, UV_CHECK)
+pub export "C" fn uv_check_stop(h: Option[Ptr[mut UvHook]]) -> CInt =
+  hook_stop_common(h, UV_CHECK)
+
+// --- Async Exports (Lock-Free Atomic Coalescing via `v0.8.0` `Ptr.atomic_cmpxchg`) ---
+
+pub export "C" fn uv_async_init(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  handle_opt: Option[Ptr[mut UvAsync]],
+  cb_opt: imm Option[extern "C" fn(Ptr[mut UvAsync]) -> Unit],
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(ap) = handle_opt else { return UV_EINVAL.to_i32() }
+  let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+  let Some(bptr) = loop_box_ptr(lp) else { return UV_EINVAL.to_i32() }
+  let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+  let scoped a = unsafe { borrow_mut_scoped(ap) }
+  let cb_tag = if cb_opt.is_some() { 1u64 } else { 0u64 }
+  let id = async_init(lb.core, ap.addr(), cb_tag)
+  init_base_handle(lp_ptr, a.base, UV_ASYNC, id)
+  a.base.flags = handle_flags(lb.core, id)
+  a.async_cb = cb_opt
+  a.pending = 0i32
+  sync_loop_fields(lp, lb)
+  0i32
+}
+
+/// Thread-safe, lock-free wakeup using 3-state Dekker wake elision:
+/// sets `UvAsync.pending` (offset 120) and `UvLoop.async_notified` (offset 76), and only
+/// issues `EVFILT_USER` (`NOTE_TRIGGER`) when `UvLoop.in_poll` (offset 80) transitions `1 -> 2`.
+pub export "C" fn uv_async_send(handle_opt: Option[Ptr[mut UvAsync]]) -> CInt {
+  let Some(ap) = handle_opt else { return UV_EINVAL.to_i32() }
+  let pend_ptr = unsafe { ap.byte_offset(120).cast@[CInt]() }
+  if unsafe { pend_ptr.atomic_load(AtomicOrdering.Acquire) } != 0i32 {
+    return 0i32
+  }
+  let flipped = unsafe {
+    pend_ptr.atomic_cmpxchg(0i32, 1i32, AtomicOrdering.SeqCst, AtomicOrdering.SeqCst)
+  }
+  if not flipped { return 0i32 }
+  let lp_ptr = {
+    let scoped a = unsafe { borrow_scoped(ap.as_const()) }
+    let Some(p) = a.base.loop_ptr else { return 0i32 }
+    p
+  }
+  let notif_ptr = unsafe { lp_ptr.byte_offset(76).cast@[CInt]() }
+  let poll_ptr = unsafe { lp_ptr.byte_offset(80).cast@[CInt]() }
+  unsafe { notif_ptr.atomic_store(1i32, AtomicOrdering.SeqCst) }
+  let should_wake = unsafe {
+    poll_ptr.atomic_cmpxchg(1i32, 2i32, AtomicOrdering.SeqCst, AtomicOrdering.Relaxed)
+  }
+  if not should_wake { return 0i32 }
+  let kq = {
+    let scoped lp = unsafe { borrow_scoped(lp_ptr.as_const()) }
+    lp.kq_fd
+  }
+  sys_poller_wake(kq)
+  0i32
+}
+
+// --- Request & Threadpool Work Exports ---
+
+pub export "C" fn uv_req_size(rtype: CInt) -> CSize {
+  let k = rtype.to_int()
+  if k == UV_REQ { return size_of@[UvReq]().to_u64() }
+  if k == UV_WORK { return size_of@[UvWork]().to_u64() }
+  if k == UV_CONNECT { return size_of@[UvConnect]().to_u64() }
+  if k == UV_WRITE { return size_of@[UvWrite]().to_u64() }
+  if k == UV_SHUTDOWN { return size_of@[UvShutdown]().to_u64() }
+  if k == UV_UDP_SEND { return size_of@[UvUdpSend]().to_u64() }
+  if k == UV_FS { return size_of@[UvFs]().to_u64() }
+  if k == UV_GETADDRINFO { return size_of@[UvGetAddrInfo]().to_u64() }
+  if k == UV_GETNAMEINFO { return size_of@[UvGetNameInfo]().to_u64() }
+  0u64
+}
+
+pub export "C" fn uv_req_get_type(req_opt: Option[Ptr[UvReq]]) -> CInt {
+  let Some(rp) = req_opt else { return UV_UNKNOWN_REQ.to_i32() }
+  let scoped r = unsafe { borrow_scoped(rp) }
+  r.req_type
+}
+
+pub export "C" fn uv_req_type_name(rtype: CInt) -> Option[Ptr[CChar]] {
+  let k = rtype.to_int()
+  if k == UV_REQ { return Some(c"req") }
+  if k == UV_CONNECT { return Some(c"connect") }
+  if k == UV_WRITE { return Some(c"write") }
+  if k == UV_SHUTDOWN { return Some(c"shutdown") }
+  if k == UV_UDP_SEND { return Some(c"udp_send") }
+  if k == UV_FS { return Some(c"fs") }
+  if k == UV_WORK { return Some(c"work") }
+  if k == UV_GETADDRINFO { return Some(c"getaddrinfo") }
+  if k == UV_GETNAMEINFO { return Some(c"getnameinfo") }
+  if k == UV_RANDOM { return Some(c"random") }
+  None
+}
+
+pub export "C" fn uv_req_get_data(req_opt: Option[Ptr[UvReq]]) -> Option[Ptr[mut CVoid]] {
+  let Some(rp) = req_opt else { return None }
+  let scoped r = unsafe { borrow_scoped(rp) }
+  match r.data { Some(p) => Some(p), None => None }
+}
+
+pub export "C" fn uv_req_set_data(req_opt: Option[Ptr[mut UvReq]], data: imm Option[Ptr[mut CVoid]]) {
+  let Some(rp) = req_opt else { return }
+  let scoped r = unsafe { borrow_mut_scoped(rp) }
+  r.data = data
+}
+
+pub export "C" fn uv_buf_init(base: imm Option[Ptr[mut CChar]], len: CUInt) -> UvBuf =
+  UvBuf { base: base, len: len.to_u64() }
+
+pub export "C" fn tesser_uv_work_worker(raw: Option[Ptr[mut CVoid]]) -> Option[Ptr[mut CVoid]] {
+  let Some(p) = raw else { return None }
+  let job: WorkJob = unsafe { from_raw(p.cast@[WorkJob]()) }
+  match unsafe { Ptr.from_addr@[UvWork](job.work_addr) } {
+    Some(wp) => {
+      let cb = {
+        let scoped w = unsafe { borrow_scoped(wp.as_const()) }
+        w.work_cb
+      }
+      match cb {
+        Some(f) => unsafe { f(wp) }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  let tid = sys_thread_self()
+  match unsafe { Ptr.from_addr@[WorkSync](job.sync_addr) } {
+    Some(sync_ptr) => {
+      let scoped ws = unsafe { borrow_mut_scoped(sync_ptr) }
+      let mp = unsafe { ws.mutex_buf.as_mut_ptr().cast@[CVoid]() }
+      sys_mutex_lock(mp)
+      ws.done.push(DoneWork { work_addr: job.work_addr, thread_id: tid, status: 0i32 })
+      sys_mutex_unlock(mp)
+    }
+    None => {}
+  }
+  sys_poller_wake(job.wake_wfd)
+  None
+}
+
+pub export "C" fn uv_queue_work(
+  loop_opt: Option[Ptr[mut UvLoop]],
+  req_opt: Option[Ptr[mut UvWork]],
+  work_cb: imm Option[extern "C" fn(Ptr[mut UvWork]) -> Unit],
+  after_work_cb: imm Option[extern "C" fn(Ptr[mut UvWork], CInt) -> Unit],
+) -> CInt {
+  let Some(lp_ptr) = loop_opt else { return UV_EINVAL.to_i32() }
+  let Some(wp) = req_opt else { return UV_EINVAL.to_i32() }
+  if work_cb.is_none() { return UV_EINVAL.to_i32() }
+  let (wfd, sync_addr) = {
+    let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+    let Some(bptr) = loop_box_ptr(lp) else { return UV_EINVAL.to_i32() }
+    let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+    lb.core.active_reqs += 1
+    sync_loop_fields(lp, lb)
+    (lp.kq_fd, lb.work_sync_addr)
+  }
+  {
+    let scoped w = unsafe { borrow_mut_scoped(wp) }
+    w.base.req_type = UV_WORK.to_i32()
+    w.loop_ptr = Some(lp_ptr)
+    w.work_cb = work_cb
+    w.after_work_cb = after_work_cb
+  }
+  let job_ptr = unsafe {
+    into_raw(WorkJob { work_addr: wp.addr(), wake_wfd: wfd, sync_addr: sync_addr })
+  }
+  let tid: mut [U64; 1] = [0u64]
+  let rc = sys_thread_create(
+    tid.as_mut_ptr(),
+    tesser_uv_work_worker,
+    Some(unsafe { job_ptr.cast@[CVoid]() }),
+  )
+  if rc != 0i32 {
+    let _drop_job: WorkJob = unsafe { from_raw(job_ptr) }
+    let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
+    let Some(bptr) = loop_box_ptr(lp) else { return rc }
+    let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+    if lb.core.active_reqs > 0 { lb.core.active_reqs -= 1 }
+    sync_loop_fields(lp, lb)
+    return rc
+  }
+  0i32
+}
+
+pub export "C" fn uv_cancel(_req: Option[Ptr[mut UvReq]]) -> CInt = UV_EBUSY.to_i32()
+
+// --- Threading & Synchronization Primitives ---
+
+pub export "C" fn uv_mutex_init(m: Ptr[mut CVoid]) -> CInt = sys_mutex_init(m)
+pub export "C" fn uv_mutex_init_recursive(m: Ptr[mut CVoid]) -> CInt = sys_mutex_init_recursive(m)
+pub export "C" fn uv_mutex_destroy(m: Ptr[mut CVoid]) { sys_mutex_destroy(m) }
+pub export "C" fn uv_mutex_lock(m: Ptr[mut CVoid]) { sys_mutex_lock(m) }
+pub export "C" fn uv_mutex_trylock(m: Ptr[mut CVoid]) -> CInt = sys_mutex_trylock(m)
+pub export "C" fn uv_mutex_unlock(m: Ptr[mut CVoid]) { sys_mutex_unlock(m) }
+
+pub export "C" fn uv_rwlock_init(rw: Ptr[mut CVoid]) -> CInt = sys_rwlock_init(rw)
+pub export "C" fn uv_rwlock_destroy(rw: Ptr[mut CVoid]) { sys_rwlock_destroy(rw) }
+pub export "C" fn uv_rwlock_rdlock(rw: Ptr[mut CVoid]) { sys_rwlock_rdlock(rw) }
+pub export "C" fn uv_rwlock_tryrdlock(rw: Ptr[mut CVoid]) -> CInt = sys_rwlock_tryrdlock(rw)
+pub export "C" fn uv_rwlock_rdunlock(rw: Ptr[mut CVoid]) { sys_rwlock_unlock(rw) }
+pub export "C" fn uv_rwlock_wrlock(rw: Ptr[mut CVoid]) { sys_rwlock_wrlock(rw) }
+pub export "C" fn uv_rwlock_trywrlock(rw: Ptr[mut CVoid]) -> CInt = sys_rwlock_trywrlock(rw)
+pub export "C" fn uv_rwlock_wrunlock(rw: Ptr[mut CVoid]) { sys_rwlock_unlock(rw) }
+
+pub export "C" fn uv_cond_init(c: Ptr[mut CVoid]) -> CInt = sys_cond_init(c)
+pub export "C" fn uv_cond_destroy(c: Ptr[mut CVoid]) { sys_cond_destroy(c) }
+pub export "C" fn uv_cond_signal(c: Ptr[mut CVoid]) { sys_cond_signal(c) }
+pub export "C" fn uv_cond_broadcast(c: Ptr[mut CVoid]) { sys_cond_broadcast(c) }
+pub export "C" fn uv_cond_wait(c: Ptr[mut CVoid], m: Ptr[mut CVoid]) { sys_cond_wait(c, m) }
+pub export "C" fn uv_cond_timedwait(c: Ptr[mut CVoid], m: Ptr[mut CVoid], timeout: U64) -> CInt =
+  sys_cond_timedwait(c, m, timeout)
+
+pub export "C" fn uv_once(once_guard: Ptr[mut CVoid], cb: extern "C" fn() -> Unit) {
+  sys_once(once_guard, cb)
+}
+
+pub export "C" fn uv_key_create(key: Ptr[mut U64]) -> CInt = sys_key_create(key)
+pub export "C" fn uv_key_delete(key: Ptr[mut U64]) {
+  let k = unsafe { key.read() }
+  sys_key_delete(k)
+}
+pub export "C" fn uv_key_get(key: Ptr[mut U64]) -> Option[Ptr[mut CVoid]] {
+  let k = unsafe { key.read() }
+  sys_key_get(k)
+}
+pub export "C" fn uv_key_set(key: Ptr[mut U64], val: Option[Ptr[mut CVoid]]) {
+  let k = unsafe { key.read() }
+  sys_key_set(k, val)
+}
+
+pub export "C" fn tesser_uv_thread_trampoline(raw: Option[Ptr[mut CVoid]]) -> Option[Ptr[mut CVoid]] {
+  let Some(p) = raw else { return None }
+  let ts: ThreadStart = unsafe { from_raw(p.cast@[ThreadStart]()) }
+  let f = ts.entry
+  let arg = unsafe { Ptr.from_addr@[CVoid](ts.arg_addr) }
+  unsafe { f(arg) }
+  None
+}
+
+pub export "C" fn uv_thread_create(
+  tid: Ptr[mut U64],
+  entry: extern "C" fn(Option[Ptr[mut CVoid]]) -> Unit,
+  arg: Option[Ptr[mut CVoid]],
+) -> CInt {
+  let a_addr = match arg {
+    Some(p) => p.addr(),
+    None => 0u64,
+  }
+  let ts_ptr = unsafe { into_raw(ThreadStart { entry: entry, arg_addr: a_addr }) }
+  let rc = sys_thread_create(tid, tesser_uv_thread_trampoline, Some(unsafe { ts_ptr.cast@[CVoid]() }))
+  if rc != 0i32 {
+    let _drop: ThreadStart = unsafe { from_raw(ts_ptr) }
+  }
+  rc
+}
+
+pub export "C" fn uv_thread_self() -> U64 = sys_thread_self()
+
+pub export "C" fn uv_thread_join(tid: Ptr[mut U64]) -> CInt {
+  let t = unsafe { tid.read() }
+  sys_thread_join(t)
+}
+
+pub export "C" fn uv_thread_equal(t1: Ptr[U64], t2: Ptr[U64]) -> CInt {
+  let a = unsafe { t1.read() }
+  let b = unsafe { t2.read() }
+  sys_thread_equal(a, b)
+}
+
+pub export "C" fn uv_sem_init(sem: Ptr[mut U32], value: CUInt) -> CInt = sys_sem_init(sem, value)
+
+pub export "C" fn uv_sem_destroy(sem: Ptr[mut U32]) {
+  let s = unsafe { sem.read() }
+  sys_sem_destroy(s)
+}
+
+pub export "C" fn uv_sem_post(sem: Ptr[mut U32]) {
+  let s = unsafe { sem.read() }
+  sys_sem_post(s)
+}
+
+pub export "C" fn uv_sem_wait(sem: Ptr[mut U32]) {
+  let s = unsafe { sem.read() }
+  sys_sem_wait(s)
+}
+
+pub export "C" fn uv_sem_trywait(sem: Ptr[mut U32]) -> CInt {
+  let s = unsafe { sem.read() }
+  sys_sem_trywait(s)
+}
+
+pub export "C" fn uv_clock_gettime(clock_id: CInt, ts_opt: Option[Ptr[mut UvTimespec64]]) -> CInt {
+  let Some(ts_ptr) = ts_opt else { return UV_EFAULT.to_i32() }
+  let (rc, sec, nsec) = sys_clock_gettime(clock_id)
+  if rc != 0i32 { return rc }
+  let scoped ts = unsafe { borrow_mut_scoped(ts_ptr) }
+  ts.tv_sec = sec
+  ts.tv_nsec = nsec
+  0i32
+}
+
+pub export "C" fn uv_library_shutdown() {}
+
+// --- Compile-time ABI Layout Verification (`v0.8.0` `offset_of` + `size_of`) ---
+
+test "stock uv.h v1.50.0 struct sizes and field offsets match Darwin arm64 ABI" {
+  assert size_of@[UvLoop]() == 1072
+  assert offset_of@[UvLoop]("data") == 0
+  assert offset_of@[UvLoop]("active_handles") == 8
+  assert offset_of@[UvLoop]("active_reqs_count") == 32
+  assert offset_of@[UvLoop]("stop_flag") == 48
+  assert offset_of@[UvLoop]("async_notified") == 76
+  assert offset_of@[UvLoop]("in_poll") == 80
+  assert offset_of@[UvLoop]("time") == 720
+
+  assert size_of@[UvHandle]() == 96
+  assert offset_of@[UvHandle]("data") == 0
+  assert offset_of@[UvHandle]("loop_ptr") == 8
+  assert offset_of@[UvHandle]("handle_type") == 16
+  assert offset_of@[UvHandle]("close_cb") == 24
+  assert offset_of@[UvHandle]("flags") == 88
+
+  assert size_of@[UvTimer]() == 152
+  assert offset_of@[UvTimer]("timer_cb") == 96
+  assert offset_of@[UvTimer]("timeout") == 128
+  assert offset_of@[UvTimer]("repeat") == 136
+  assert offset_of@[UvTimer]("start_id") == 144
+
+  assert size_of@[UvHook]() == 120
+  assert offset_of@[UvHook]("cb") == 96
+
+  assert size_of@[UvAsync]() == 128
+  assert offset_of@[UvAsync]("async_cb") == 96
+  assert offset_of@[UvAsync]("pending") == 120
+
+  assert size_of@[UvReq]() == 64
+  assert size_of@[UvWork]() == 128
+  assert offset_of@[UvWork]("loop_ptr") == 64
+  assert offset_of@[UvWork]("work_cb") == 72
+  assert offset_of@[UvWork]("after_work_cb") == 80
+
+  assert size_of@[UvBuf]() == 16
+}
