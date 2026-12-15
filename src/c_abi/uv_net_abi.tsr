@@ -150,6 +150,7 @@ use uv.sys_abi.{
   sys_socket,
   sys_unlink,
   sys_write_raw,
+  sys_writev_raw,
 }
 
 let REQ_KIND_WRITE: I32 = 1i32
@@ -838,11 +839,16 @@ pub fn run_pending_io_reqs(lp_ptr: Ptr[mut UvLoop], bptr: Ptr[mut LoopBox]) -> B
   ran
 }
 
-/// Dispatches ready `(fd_or_ident, event_mask)` pairs returned by `sys_poller_poll_io`.
-pub fn dispatch_io_events(lp_ptr: Ptr[mut UvLoop], bptr: Ptr[mut LoopBox], ready: rd Vec[(I32, U32)]) {
+/// Dispatches ready `(fd_or_ident, event_mask)` entries stored in `LoopBox.ready_fds`/`ready_masks`
+/// with zero heap allocation per poll tick.
+pub fn dispatch_io_events_from_box(lp_ptr: Ptr[mut UvLoop], bptr: Ptr[mut LoopBox], n_ready: Int) {
   let mut i = 0
-  while i < ready.len {
-    let (fd, mask) = ready[i]
+  while i < n_ready {
+    let (fd, mask) = {
+      let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
+      if i >= lb.ready_fds.len or i >= lb.ready_masks.len { return }
+      (lb.ready_fds[i] + 0i32, lb.ready_masks[i] | 0u32)
+    }
     if (mask & IO_SIGNAL) != 0u32 {
       dispatch_signal_event(lp_ptr, bptr, fd)
       i += 1
@@ -1232,24 +1238,17 @@ pub export "C" fn uv_try_write(
   }
   if fd < 0i32 { return UV_EBADF.to_i32() }
   if busy { return UV_EAGAIN.to_i32() }
-  let mut written = 0i64
-  let mut i = 0
   let nb = nbufs.to_int()
-  while i < nb {
-    let b = unsafe { bufs.offset(i).read() }
-    if b.len > 0u64 {
-      let Some(base) = b.base else { return UV_EFAULT.to_i32() }
-      let n = sys_write_raw(fd, unsafe { base.as_const().cast@[U8]() }, b.len)
-      if n < 0i64 {
-        if written > 0i64 { return written.to_i32() }
-        return n.to_i32()
-      }
-      written += n
-      if n.to_u64() < b.len { return written.to_i32() }
-    }
-    i += 1
+  if nb <= 0 { return 0i32 }
+  if nb == 1 {
+    let b = unsafe { bufs.offset(0).read() }
+    if b.len == 0u64 { return 0i32 }
+    let Some(base) = b.base else { return UV_EFAULT.to_i32() }
+    return sys_write_raw(fd, unsafe { base.as_const().cast@[U8]() }, b.len).to_i32()
   }
-  written.to_i32()
+  // Zero-copy scatter-gather writev: uv_buf_t matches Darwin struct iovec identically
+  let n = sys_writev_raw(fd, unsafe { bufs.cast@[CVoid]() }, nbufs.to_i32())
+  n.to_i32()
 }
 
 pub export "C" fn uv_write(
@@ -1289,31 +1288,44 @@ pub export "C" fn uv_write(
     w.handle = Some(sp)
   }
 
-  // Fast path: try writing immediately with zero heap allocation when queue is empty
+  // Fast path: try writing immediately in a single syscall (`write` for 1 buf, `writev` for >1 bufs)
   let mut bi = 0
   let mut boff = 0u64
   let mut immediate_err = 0i32
   if can_try_now {
-    while bi < nb {
-      let b = unsafe { bufs.offset(bi).read() }
+    if nb == 1 {
+      let b = unsafe { bufs.offset(0).read() }
       if b.len == 0u64 {
-        bi += 1
-        continue
-      }
-      let Some(base) = b.base else { return UV_EFAULT.to_i32() }
-      let n = sys_write_raw(fd, unsafe { base.as_const().cast@[U8]() }, b.len)
-      if n >= 0i64 {
-        if n.to_u64() == b.len {
-          bi += 1
-        } else {
-          boff = n.to_u64()
-          break
-        }
-      } else if n == UV_EAGAIN.to_i64() or n == -4i64 {
-        break
+        bi = 1
       } else {
+        let Some(base) = b.base else { return UV_EFAULT.to_i32() }
+        let n = sys_write_raw(fd, unsafe { base.as_const().cast@[U8]() }, b.len)
+        if n >= 0i64 {
+          if n.to_u64() == b.len {
+            bi = 1
+          } else {
+            boff = n.to_u64()
+          }
+        } else if n != UV_EAGAIN.to_i64() and n != -4i64 {
+          immediate_err = n.to_i32()
+        }
+      }
+    } else {
+      let n = sys_writev_raw(fd, unsafe { bufs.cast@[CVoid]() }, nbufs.to_i32())
+      if n >= 0i64 {
+        let mut rem = n.to_u64()
+        while bi < nb {
+          let b = unsafe { bufs.offset(bi).read() }
+          if rem >= b.len {
+            rem -= b.len
+            bi += 1
+          } else {
+            boff = rem
+            break
+          }
+        }
+      } else if n != UV_EAGAIN.to_i64() and n != -4i64 {
         immediate_err = n.to_i32()
-        break
       }
     }
   }

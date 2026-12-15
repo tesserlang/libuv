@@ -3,6 +3,7 @@
 mod uv.c_types
 
 use std.ffi.{CChar, CInt, CSize, CSSize, CUInt, CVoid, Ptr, offset_of, size_of}
+use uv.core.io_state.{IoChange}
 use uv.core.loop_state.{LoopCore, loop_alive}
 use uv.core.types.{FLAG_REF, HandleId, MAGIC_UV_HANDLE, MAGIC_UV_LOOP}
 
@@ -283,21 +284,37 @@ pub extern "C" type SockAddrUn = {
   pub sun_path: [U8; 104],
 }
 
+pub type PendingWork = {
+  pub work_addr: U64,
+  pub wake_kq: CInt,
+}
+
 pub type DoneWork = {
   pub work_addr: U64,
-  pub thread_id: U64,
   pub status: CInt,
 }
 
 pub type WorkSync = {
   pub mutex_buf: [U64; 8],
+  pub cond_buf: [U64; 8],
+  pub pending: Vec[PendingWork],
+  pub pending_head: Int,
   pub done: Vec[DoneWork],
+  pub pool_started: Bool,
+  pub shutdown: Bool,
+  pub worker_count: Int,
+  pub idle_workers: Int,
+  pub worker_tids: [U64; 4],
 }
 
 pub type LoopBox = {
   pub core: LoopCore,
   pub work_sync_addr: U64,
   pub last_synced_active_handles: Int,
+  pub io_changes: Vec[IoChange],
+  pub ready_fds: Vec[I32],
+  pub ready_masks: Vec[U32],
+  pub done_work_scratch: Vec[DoneWork],
 }
 
 pub fn sync_loop_fields(lp: mut UvLoop, lb: mut LoopBox) {

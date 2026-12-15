@@ -20,6 +20,7 @@ use std.ffi.{
 use uv.c_types.{
   DoneWork,
   LoopBox,
+  PendingWork,
   UvAsync,
   UvBuf,
   UvConnect,
@@ -51,8 +52,8 @@ use uv.c_types.{
   loop_box_ptr,
   sync_loop_fields,
 }
-use uv.core.io_state.{io_collect_changes, io_has_done}
-use uv.net_abi.{close_io_handle, dispatch_io_events, run_pending_io_reqs}
+use uv.core.io_state.{io_collect_changes_into, io_has_done}
+use uv.net_abi.{close_io_handle, dispatch_io_events_from_box, run_pending_io_reqs}
 use uv.sys_ext_abi.{close_ext_handle}
 use uv.core.types.{
   DispatchItem,
@@ -190,7 +191,7 @@ use uv.sys_abi.{
   sys_once,
   sys_poller_close,
   sys_poller_init,
-  sys_poller_poll_io,
+  sys_poller_poll_io_into,
   sys_poller_wait,
   sys_poller_wake,
   sys_rwlock_destroy,
@@ -235,54 +236,58 @@ fn has_completed_work(sync_addr: U64) -> Bool {
   nonempty
 }
 
-fn take_completed_work(sync_addr: U64) -> Vec[DoneWork] {
-  let Some(sync_ptr) = unsafe { Ptr.from_addr@[WorkSync](sync_addr) } else { return [] }
-  let out: iso Vec[DoneWork] = Vec.new()
-  {
-    let scoped ws = unsafe { borrow_mut_scoped(sync_ptr) }
-    let mp = unsafe { ws.mutex_buf.as_mut_ptr().cast@[CVoid]() }
-    sys_mutex_lock(mp)
-    let mut i = 0
-    while i < ws.done.len {
-      let d = ws.done[i]
-      out.push(DoneWork { work_addr: d.work_addr, thread_id: d.thread_id, status: d.status })
-      i += 1
-    }
-    ws.done.clear()
-    sys_mutex_unlock(mp)
+fn take_completed_work_into(sync_addr: U64, out: mut Vec[DoneWork]) {
+  out.clear()
+  let Some(sync_ptr) = unsafe { Ptr.from_addr@[WorkSync](sync_addr) } else { return }
+  let scoped ws = unsafe { borrow_mut_scoped(sync_ptr) }
+  let mp = unsafe { ws.mutex_buf.as_mut_ptr().cast@[CVoid]() }
+  sys_mutex_lock(mp)
+  let mut i = 0
+  while i < ws.done.len {
+    let d = ws.done[i]
+    out.push(DoneWork { work_addr: d.work_addr, status: d.status })
+    i += 1
   }
-  out
+  ws.done.clear()
+  sys_mutex_unlock(mp)
 }
 
 fn run_completed_work(lp_ptr: Ptr[mut UvLoop], bptr: Ptr[mut LoopBox]) -> Bool {
-  let sync_addr = {
-    let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
-    lb.work_sync_addr
+  let n = {
+    let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+    take_completed_work_into(lb.work_sync_addr, lb.done_work_scratch)
+    lb.done_work_scratch.len
   }
-  let items = take_completed_work(sync_addr)
-  if items.len == 0 { return false }
+  if n == 0 { return false }
   let mut i = 0
-  while i < items.len {
-    let item = items[i]
-    let _ = sys_thread_join(item.thread_id)
-    {
+  while i < n {
+    let (work_addr, status) = {
       let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
       let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+      let res = if i < lb.done_work_scratch.len {
+        let item = lb.done_work_scratch[i]
+        (item.work_addr, item.status)
+      } else {
+        (0u64, 0i32)
+      }
       if lb.core.active_reqs > 0 { lb.core.active_reqs -= 1 }
       sync_loop_fields(lp, lb)
+      res
     }
-    match unsafe { Ptr.from_addr@[UvWork](item.work_addr) } {
-      Some(wp) => {
-        let cb = {
-          let scoped w = unsafe { borrow_scoped(wp.as_const()) }
-          w.after_work_cb
+    if work_addr != 0u64 {
+      match unsafe { Ptr.from_addr@[UvWork](work_addr) } {
+        Some(wp) => {
+          let cb = {
+            let scoped w = unsafe { borrow_scoped(wp.as_const()) }
+            w.after_work_cb
+          }
+          match cb {
+            Some(f) => unsafe { f(wp, status) }
+            None => {}
+          }
         }
-        match cb {
-          Some(f) => unsafe { f(wp, item.status) }
-          None => {}
-        }
+        None => {}
       }
-      None => {}
     }
     i += 1
   }
@@ -576,11 +581,32 @@ pub export "C" fn uv_loop_init(loop_opt: Option[Ptr[mut UvLoop]]) -> CInt {
   let kq = sys_poller_init()
   if kq < 0i32 { return UV_ENOMEM.to_i32() }
 
-  let ws_ptr = unsafe { into_raw(WorkSync { mutex_buf: [0u64; 8], done: [] }) }
+  let ws_ptr = unsafe {
+    into_raw(WorkSync {
+      mutex_buf: [0u64; 8],
+      cond_buf: [0u64; 8],
+      pending: [],
+      pending_head: 0,
+      done: [],
+      pool_started: false,
+      shutdown: false,
+      worker_count: 0,
+      idle_workers: 0,
+      worker_tids: [0u64; 4],
+    })
+  }
   let mr = {
     let scoped ws = unsafe { borrow_mut_scoped(ws_ptr) }
     let mp = unsafe { ws.mutex_buf.as_mut_ptr().cast@[CVoid]() }
-    sys_mutex_init(mp)
+    let cp = unsafe { ws.cond_buf.as_mut_ptr().cast@[CVoid]() }
+    let r1 = sys_mutex_init(mp)
+    if r1 != 0i32 {
+      r1
+    } else {
+      let r2 = sys_cond_init(cp)
+      if r2 != 0i32 { sys_mutex_destroy(mp) }
+      r2
+    }
   }
   if mr != 0i32 {
     let _drop_ws: WorkSync = unsafe { from_raw(ws_ptr) }
@@ -594,6 +620,10 @@ pub export "C" fn uv_loop_init(loop_opt: Option[Ptr[mut UvLoop]]) -> CInt {
       core: loop_core_new(now),
       work_sync_addr: ws_ptr.addr(),
       last_synced_active_handles: 0,
+      io_changes: [],
+      ready_fds: [],
+      ready_masks: [],
+      done_work_scratch: [],
     })
   }
   let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
@@ -657,9 +687,34 @@ pub export "C" fn uv_loop_close(loop_opt: Option[Ptr[mut UvLoop]]) -> CInt {
   let owned: LoopBox = unsafe { from_raw(bptr) }
   match unsafe { Ptr.from_addr@[WorkSync](owned.work_sync_addr) } {
     Some(ws_ptr) => {
+      // Shut down and join any persistent worker threads cleanly before destroying sync primitives
+      let tids: mut [U64; 4] = [0u64; 4]
+      let nworkers = {
+        let scoped ws = unsafe { borrow_mut_scoped(ws_ptr) }
+        let mp = unsafe { ws.mutex_buf.as_mut_ptr().cast@[CVoid]() }
+        let cp = unsafe { ws.cond_buf.as_mut_ptr().cast@[CVoid]() }
+        sys_mutex_lock(mp)
+        ws.shutdown = true
+        let wc = ws.worker_count
+        let mut wi = 0
+        while wi < wc and wi < 4 {
+          tids[wi] = ws.worker_tids[wi] | 0u64
+          wi += 1
+        }
+        sys_cond_broadcast(cp)
+        sys_mutex_unlock(mp)
+        wc
+      }
+      let mut ji = 0
+      while ji < nworkers and ji < 4 {
+        let _ = sys_thread_join(tids[ji])
+        ji += 1
+      }
       {
         let scoped ws = unsafe { borrow_mut_scoped(ws_ptr) }
         let mp = unsafe { ws.mutex_buf.as_mut_ptr().cast@[CVoid]() }
+        let cp = unsafe { ws.cond_buf.as_mut_ptr().cast@[CVoid]() }
+        sys_cond_destroy(cp)
         sys_mutex_destroy(mp)
       }
       let _drop_ws: WorkSync = unsafe { from_raw(ws_ptr) }
@@ -824,7 +879,7 @@ pub export "C" fn uv_run(loop_opt: Option[Ptr[mut UvLoop]], mode: CInt) -> CInt 
     }
     if stopped { break }
 
-    let can_sleep = not has_idle and (not has_reqs or {
+    let can_sleep = m == UV_RUN_ONCE and not has_idle and (not has_reqs or {
       let scoped lb = unsafe { borrow_scoped(bptr.as_const()) }
       not has_completed_work(lb.work_sync_addr)
     })
@@ -870,10 +925,6 @@ pub export "C" fn uv_run(loop_opt: Option[Ptr[mut UvLoop]], mode: CInt) -> CInt 
     }
 
     if has_io {
-      let changes = {
-        let scoped lb = unsafe { borrow_mut_scoped(bptr) }
-        io_collect_changes(lb.core.io)
-      }
       let notif_ptr = unsafe { lp_ptr.byte_offset(76).cast@[CInt]() }
       let poll_ptr = unsafe { lp_ptr.byte_offset(80).cast@[CInt]() }
       unsafe { poll_ptr.atomic_store(1i32, AtomicOrdering.SeqCst) }
@@ -882,11 +933,17 @@ pub export "C" fn uv_run(loop_opt: Option[Ptr[mut UvLoop]], mode: CInt) -> CInt 
       } else {
         timeout
       }
-      let ready = sys_poller_poll_io(kq, changes, eff_timeout)
+      let n_ready = {
+        let scoped lb = unsafe { borrow_mut_scoped(bptr) }
+        io_collect_changes_into(lb.core.io, lb.io_changes)
+        let small = lb.core.io.active_io_count <= 16
+        sys_poller_poll_io_into(kq, lb.io_changes, eff_timeout, small, lb.ready_fds, lb.ready_masks)
+        lb.ready_fds.len
+      }
       unsafe { poll_ptr.atomic_store(0i32, AtomicOrdering.Release) }
       uv_update_time(Some(lp_ptr))
-      if ready.len > 0 {
-        dispatch_io_events(lp_ptr, bptr, ready)
+      if n_ready > 0 {
+        dispatch_io_events_from_box(lp_ptr, bptr, n_ready)
       }
     } else if timeout != 0 {
       // 3-state Dekker wake-elision protocol (zero I/O watchers fast path):
@@ -1406,34 +1463,86 @@ pub export "C" fn uv_req_set_data(req_opt: Option[Ptr[mut UvReq]], data: imm Opt
 pub export "C" fn uv_buf_init(base: imm Option[Ptr[mut CChar]], len: CUInt) -> UvBuf =
   UvBuf { base: base, len: len.to_u64() }
 
+/// Persistent worker thread loop for `uv_queue_work` (4 workers per loop, lazy-started).
+/// Combines pushing the completed job and popping the next pending job into a single
+/// mutex acquisition (1 lock/job under sustained load) and tracks `idle_workers` so
+/// `uv_queue_work` elides redundant `pthread_cond_signal` calls.
 pub export "C" fn tesser_uv_work_worker(raw: Option[Ptr[mut CVoid]]) -> Option[Ptr[mut CVoid]] {
   let Some(p) = raw else { return None }
-  let job: WorkJob = unsafe { from_raw(p.cast@[WorkJob]()) }
-  match unsafe { Ptr.from_addr@[UvWork](job.work_addr) } {
-    Some(wp) => {
-      let cb = {
-        let scoped w = unsafe { borrow_scoped(wp.as_const()) }
-        w.work_cb
-      }
-      match cb {
-        Some(f) => unsafe { f(wp) }
-        None => {}
+  let sync_ptr = unsafe { p.cast@[WorkSync]() }
+  let mut cur_job: Option[PendingWork] = None
+  while true {
+    let job = match cur_job {
+      Some(j) => j
+      None => {
+        let next_opt = {
+          let scoped ws = unsafe { borrow_mut_scoped(sync_ptr) }
+          let mp = unsafe { ws.mutex_buf.as_mut_ptr().cast@[CVoid]() }
+          let cp = unsafe { ws.cond_buf.as_mut_ptr().cast@[CVoid]() }
+          sys_mutex_lock(mp)
+          while ws.pending_head >= ws.pending.len and not ws.shutdown {
+            ws.idle_workers += 1
+            sys_cond_wait(cp, mp)
+            ws.idle_workers -= 1
+          }
+          let head = ws.pending_head
+          let res = if head >= 0 and head < ws.pending.len {
+            let j = ws.pending[head]
+            ws.pending_head = head + 1
+            if ws.pending_head >= ws.pending.len {
+              ws.pending.clear()
+              ws.pending_head = 0
+            }
+            Some(PendingWork { work_addr: j.work_addr, wake_kq: j.wake_kq })
+          } else {
+            None
+          }
+          sys_mutex_unlock(mp)
+          res
+        }
+        let Some(j) = next_opt else { return None }
+        j
       }
     }
-    None => {}
-  }
-  let tid = sys_thread_self()
-  match unsafe { Ptr.from_addr@[WorkSync](job.sync_addr) } {
-    Some(sync_ptr) => {
+    match unsafe { Ptr.from_addr@[UvWork](job.work_addr) } {
+      Some(wp) => {
+        let cb = {
+          let scoped w = unsafe { borrow_scoped(wp.as_const()) }
+          w.work_cb
+        }
+        match cb {
+          Some(f) => unsafe { f(wp) }
+          None => {}
+        }
+      }
+      None => {}
+    }
+    let (need_wake, next_job) = {
       let scoped ws = unsafe { borrow_mut_scoped(sync_ptr) }
       let mp = unsafe { ws.mutex_buf.as_mut_ptr().cast@[CVoid]() }
       sys_mutex_lock(mp)
-      ws.done.push(DoneWork { work_addr: job.work_addr, thread_id: tid, status: 0i32 })
+      ws.done.push(DoneWork { work_addr: job.work_addr, status: 0i32 })
+      let first = ws.done.len == 1
+      let head = ws.pending_head
+      let nj = if head >= 0 and head < ws.pending.len {
+        let j = ws.pending[head]
+        ws.pending_head = head + 1
+        if ws.pending_head >= ws.pending.len {
+          ws.pending.clear()
+          ws.pending_head = 0
+        }
+        Some(PendingWork { work_addr: j.work_addr, wake_kq: j.wake_kq })
+      } else {
+        None
+      }
       sys_mutex_unlock(mp)
+      (first, nj)
     }
-    None => {}
+    if need_wake {
+      sys_poller_wake(job.wake_kq)
+    }
+    cur_job = next_job
   }
-  sys_poller_wake(job.wake_wfd)
   None
 }
 
@@ -1461,24 +1570,35 @@ pub export "C" fn uv_queue_work(
     w.work_cb = work_cb
     w.after_work_cb = after_work_cb
   }
-  let job_ptr = unsafe {
-    into_raw(WorkJob { work_addr: wp.addr(), wake_wfd: wfd, sync_addr: sync_addr })
+  let Some(sync_ptr) = unsafe { Ptr.from_addr@[WorkSync](sync_addr) } else {
+    return UV_EINVAL.to_i32()
   }
-  let tid: mut [U64; 1] = [0u64]
-  let rc = sys_thread_create(
-    tid.as_mut_ptr(),
-    tesser_uv_work_worker,
-    Some(unsafe { job_ptr.cast@[CVoid]() }),
-  )
-  if rc != 0i32 {
-    let _drop_job: WorkJob = unsafe { from_raw(job_ptr) }
-    let scoped lp = unsafe { borrow_mut_scoped(lp_ptr) }
-    let Some(bptr) = loop_box_ptr(lp) else { return rc }
-    let scoped lb = unsafe { borrow_mut_scoped(bptr) }
-    if lb.core.active_reqs > 0 { lb.core.active_reqs -= 1 }
-    sync_loop_fields(lp, lb)
-    return rc
+  let scoped ws = unsafe { borrow_mut_scoped(sync_ptr) }
+  let mp = unsafe { ws.mutex_buf.as_mut_ptr().cast@[CVoid]() }
+  let cp = unsafe { ws.cond_buf.as_mut_ptr().cast@[CVoid]() }
+  sys_mutex_lock(mp)
+  if not ws.pool_started {
+    ws.pool_started = true
+    let mut wi = 0
+    while wi < 4 {
+      let tid: mut [U64; 1] = [0u64]
+      let rc = sys_thread_create(
+        tid.as_mut_ptr(),
+        tesser_uv_work_worker,
+        Some(unsafe { sync_ptr.cast@[CVoid]() }),
+      )
+      if rc == 0i32 and ws.worker_count >= 0 and ws.worker_count < 4 {
+        ws.worker_tids[ws.worker_count] = tid[0]
+        ws.worker_count += 1
+      }
+      wi += 1
+    }
   }
+  ws.pending.push(PendingWork { work_addr: wp.addr(), wake_kq: wfd })
+  if ws.idle_workers > 0 {
+    sys_cond_signal(cp)
+  }
+  sys_mutex_unlock(mp)
   0i32
 }
 

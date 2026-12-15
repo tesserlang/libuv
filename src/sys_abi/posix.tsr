@@ -125,6 +125,7 @@ extern "C" {
   fn pipe(fds: Ptr[mut CInt]) -> CInt
   fn read(fd: CInt, buf: Ptr[mut U8], n: CSize) -> CSSize
   fn write(fd: CInt, buf: Ptr[U8], n: CSize) -> CSSize
+  fn writev(fd: CInt, iov: Ptr[CVoid], iovcnt: CInt) -> CSSize
   fn fcntl(fd: CInt, cmd: CInt, ...) -> CInt
   fn nanosleep(req: Ptr[Timespec], rem: Option[Ptr[mut Timespec]]) -> CInt
 
@@ -620,6 +621,13 @@ pub fn sys_write_raw(fd: CInt, buf: Ptr[U8], len: CSize) -> CSSize {
   n
 }
 
+/// Scatter-gather `writev(fd, iov, iovcnt)`; `uv_buf_t` has identical layout to Darwin `struct iovec`.
+pub fn sys_writev_raw(fd: CInt, iov: Ptr[CVoid], iovcnt: CInt) -> CSSize {
+  let n = unsafe { writev(fd, iov, iovcnt) }
+  if n < 0i64 { return sys_neg_errno().to_i64() }
+  n
+}
+
 pub fn sys_sendto_raw(
   fd: CInt,
   buf: Ptr[CVoid],
@@ -662,17 +670,76 @@ pub fn sys_unlink(path: Ptr[CChar]) {
   let _ = unsafe { unlink(path) }
 }
 
-/// Submits batched `IoChange` filter updates and waits for up to 64 ready kqueue events
-/// in a single `kevent()` syscall. Returns `(fd, ready_mask)` pairs (excluding `EVFILT_USER`).
-pub fn sys_poller_poll_io(
+fn decode_kevent_into(ev: rd Kevent, out_fds: mut Vec[I32], out_masks: mut Vec[U32]) {
+  if ev.filter == EVFILT_USER { return }
+  let is_err = (ev.flags & EV_ERROR) != 0u16
+  if is_err and ev.data != 0i64 { return }
+  let fd = ev.ident.to_i32()
+  let mut mask = 0u32
+  if ev.filter == EVFILT_READ {
+    mask = IO_READ
+    if (ev.flags & EV_EOF) != 0u16 {
+      mask = mask | IO_DISCONNECT
+    }
+  } else if ev.filter == EVFILT_WRITE {
+    mask = IO_WRITE
+    if (ev.flags & EV_EOF) != 0u16 {
+      mask = mask | IO_DISCONNECT
+    }
+  } else if ev.filter == EVFILT_SIGNAL {
+    mask = IO_SIGNAL
+  } else if ev.filter == EVFILT_PROC {
+    mask = IO_PROC_EXIT
+  }
+  if mask != 0u32 {
+    out_fds.push(fd)
+    out_masks.push(mask)
+  }
+}
+
+/// Zero-allocation kqueue poll reusing `out_fds`/`out_masks`.
+/// Steady-state fast path (`changes.len == 0` and `small_hint`): skips the 2 KiB changelist
+/// stack array completely and uses a 16-event (512-byte) stack receive buffer.
+pub fn sys_poller_poll_io_into(
   kq: CInt,
   changes: rd Vec[IoChange],
   timeout_ms: Int,
-) -> Vec[(I32, U32)] {
-  let out: mut Vec[(I32, U32)] = []
-  if kq < 0i32 { return out }
+  small_hint: Bool,
+  out_fds: mut Vec[I32],
+  out_masks: mut Vec[U32],
+) {
+  out_fds.clear()
+  out_masks.clear()
+  if kq < 0i32 { return }
 
-  // Build changelist in chunks of up to 64 (flush overflow first if > 64)
+  if changes.len == 0 and small_hint {
+    let events: mut [Kevent; 16] = [Kevent {
+      ident: 0u64,
+      filter: 0i16,
+      flags: 0u16,
+      fflags: 0u32,
+      data: 0i64,
+      udata: 0u64,
+    }; 16]
+    let nev = if timeout_ms < 0 {
+      unsafe { kevent(kq, None, 0i32, Some(events.as_mut_ptr()), 16i32, None) }
+    } else {
+      let ms = timeout_ms.to_u64()
+      let ts: [Timespec; 1] = [Timespec {
+        tv_sec: (ms / 1000u64).to_i64(),
+        tv_nsec: ((ms % 1000u64) * 1_000_000u64).to_i64(),
+      }]
+      unsafe { kevent(kq, None, 0i32, Some(events.as_mut_ptr()), 16i32, Some(ts.as_ptr())) }
+    }
+    let mut ei = 0
+    let n_ready = nev.to_int()
+    while ei < n_ready and ei < 16 {
+      decode_kevent_into(events[ei], out_fds, out_masks)
+      ei += 1
+    }
+    return
+  }
+
   let chg_buf: mut [Kevent; 64] = [Kevent {
     ident: 0u64,
     filter: 0i16,
@@ -736,35 +803,9 @@ pub fn sys_poller_poll_io(
   let mut ei = 0
   let n_ready = nev.to_int()
   while ei < n_ready and ei < 64 {
-    let ev = events[ei]
-    if ev.filter != EVFILT_USER {
-      let is_err = (ev.flags & EV_ERROR) != 0u16
-      if not is_err or ev.data == 0i64 {
-        let fd = ev.ident.to_i32()
-        let mut mask = 0u32
-        if ev.filter == EVFILT_READ {
-          mask = IO_READ
-          if (ev.flags & EV_EOF) != 0u16 {
-            mask = mask | IO_DISCONNECT
-          }
-        } else if ev.filter == EVFILT_WRITE {
-          mask = IO_WRITE
-          if (ev.flags & EV_EOF) != 0u16 {
-            mask = mask | IO_DISCONNECT
-          }
-        } else if ev.filter == EVFILT_SIGNAL {
-          mask = IO_SIGNAL
-        } else if ev.filter == EVFILT_PROC {
-          mask = IO_PROC_EXIT
-        }
-        if mask != 0u32 {
-          out.push((fd, mask))
-        }
-      }
-    }
+    decode_kevent_into(events[ei], out_fds, out_masks)
     ei += 1
   }
-  out
 }
 
 // --- Phase 3: Darwin kqueue Signal/Process, Filesystem, DNS, Spawn, and TTY Wrappers ---

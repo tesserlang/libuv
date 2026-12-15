@@ -352,10 +352,9 @@ pub fn io_close_fd(tbl: mut IoTable, fd: I32) {
   }
 }
 
-/// Drains `dirty_watchers` into a minimal batch of kqueue filter add/delete operations
-/// and advances each watcher's `events` to match `pevents`.
-pub fn io_collect_changes(tbl: mut IoTable) -> Vec[IoChange] {
-  let out: mut Vec[IoChange] = []
+/// Drains `dirty_watchers` into a caller-owned reusable `out` vector (zero heap allocation).
+pub fn io_collect_changes_into(tbl: mut IoTable, out: mut Vec[IoChange]) {
+  out.clear()
   let mut i = 0
   while i < tbl.dirty_watchers.len {
     let wid = tbl.dirty_watchers[i].to_int()
@@ -386,7 +385,6 @@ pub fn io_collect_changes(tbl: mut IoTable) -> Vec[IoChange] {
     i += 1
   }
   tbl.dirty_watchers.clear()
-  out
 }
 
 /// Looks up the active watcher registered for `fd`, returning `None` if closed or unknown.
@@ -665,16 +663,17 @@ test "io_table batches deferred kqueue add/delete changes and advances write que
   let tbl: mut IoTable = io_table_new()
   io_start(tbl, 7i32, 0, 1, UV_TCP, IO_READ)
   io_start(tbl, 7i32, 0, 1, UV_TCP, IO_WRITE)
-  let c1 = io_collect_changes(tbl)
+  let c1: mut Vec[IoChange] = []
+  io_collect_changes_into(tbl, c1)
   assert c1.len == 2
   assert c1[0].fd == 7i32 and c1[0].op == IO_CHG_ADD_READ
   assert c1[1].fd == 7i32 and c1[1].op == IO_CHG_ADD_WRITE
 
-  // Stopping WRITE emits only DEL_WRITE
+  // Stopping WRITE emits only DEL_WRITE (reusing the same scratch buffer)
   io_stop(tbl, 7i32, IO_WRITE)
-  let c2 = io_collect_changes(tbl)
-  assert c2.len == 1
-  assert c2[0].fd == 7i32 and c2[0].op == IO_CHG_DEL_WRITE
+  io_collect_changes_into(tbl, c1)
+  assert c1.len == 1
+  assert c1[0].fd == 7i32 and c1[0].op == IO_CHG_DEL_WRITE
 
   // Stream multi-buf write queue advances across buffer boundaries
   let sidx = io_alloc_stream(tbl, 0x1000u64)
